@@ -80,7 +80,7 @@ async fn sms_locked_disabled_stale_and_ambiguous_do_not_copy()->Result<()> {
     let mut config=core.config();config.copy_sms_codes=false;core.config.send_replace(config);
     core.receive_test(&core.store,&device,Message::Sms(sms_message("OTP 7731-22")),&mut None,&tx).await?;rx.recv().await;
     core.receive_test(&core.store,&device,Message::Sms(sms_message("Tu código es 4821 o 9921")),&mut None,&tx).await?;rx.recv().await;
-    assert!(actions.notices.lock().unwrap()[2].body.contains("4821 o 9921"));
+    assert!(actions.notices.lock().unwrap()[2].body.contains("•••• o ••••"));
     assert_eq!(actions.notices.lock().unwrap()[2].actions,vec![("sms-text","Copy Text")]);
     let mut stale=sms_message("OTP 333444");stale.received_at=crate::now_ms()-120_001;
     core.receive_test(&core.store,&device,Message::Sms(stale),&mut None,&tx).await?;rx.recv().await;
@@ -278,4 +278,144 @@ async fn sms_installed_secret_survives_reconnect_until_expiry_or_explicit_revoca
         core.shutdown_actions().await?;
     }
     Ok(())
+}
+
+// No DesktopActions: clipboard installation and expiry stay in this fixture;
+// peer delivery queues are inspected without opening a connection.
+async fn assert_sms_copy_text_stays_secret(text: &str) -> Result<()> {
+    let actions = Arc::new(SmsActions::default());
+    let (_dir, core, device) = fixture(actions.clone()).await?;
+    let computer = Id::new(crate::random_hex(16))?;
+    core.store
+        .pair(computer.clone(), Hash::new(crate::random_hex(32))?)
+        .await?;
+    let _phone_session = admit_ui_test_phone(&core, &device, 1)?;
+    let _computer_session = admit_ui_test_phone(&core, &computer, 2)?;
+    core.sessions
+        .lock()
+        .unwrap()
+        .sessions
+        .get_mut(&computer)
+        .unwrap()
+        .role = "computer".into();
+    let mut config = core.config();
+    config.clipboard_mode = crate::config::ClipboardMode::Automatic;
+    config.clipboard_sync_to_phone = true;
+    core.config.send_replace(config);
+    assert_eq!(core.automatic_target().unwrap().recipients.len(), 2);
+    assert!(crate::sms::detect(text).is_none());
+    let before = core.store.clipboard_snapshot().await?;
+    let (tx, mut rx) = mpsc::channel(1);
+    core.receive_test(
+        &core.store,
+        &device,
+        Message::Sms(sms_message(text)),
+        &mut None,
+        &tx,
+    )
+    .await?;
+    assert!(matches!(rx.recv().await, Some(Message::Ack(_))));
+    assert!(actions.clipboard.lock().unwrap().is_empty());
+    let notice = actions.notices.lock().unwrap()[0].clone();
+    assert_eq!(notice.actions, vec![("sms-text", "Copy Text")]);
+    core.copy_sms(notice.sms_target.unwrap(), false).await;
+    core.clipboard_test_idle().await;
+    assert_eq!(
+        *actions.clipboard.lock().unwrap(),
+        vec![(text.into(), true)]
+    );
+    assert!(core.automatic.lock().unwrap().selections.is_empty());
+    assert!(core.automatic.lock().unwrap().latest.is_empty());
+    core.set_setting("clipboard_mode".into(), "manual".into())
+        .await?;
+    for peer in [&device, &computer] {
+        assert!(
+            core.share_clipboard(crate::outbox::Targets::Devices(vec![peer.clone()]))
+                .await
+                .is_err()
+        );
+    }
+    let after = core.store.clipboard_snapshot().await?;
+    assert_eq!((after.0, after.1), (before.0, before.1));
+    assert!(
+        before.2.is_empty() && after.2.is_empty(),
+        "SMS must not enter clipboard history"
+    );
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(59)).await;
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(actions.drains.load(Ordering::SeqCst), 0);
+    tokio::time::advance(Duration::from_secs(2)).await;
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        actions.drains.load(Ordering::SeqCst),
+        1,
+        "Copy Text must expire like Copy Code"
+    );
+    tokio::time::resume();
+    assert!(core.automatic.lock().unwrap().latest.is_empty());
+    core.shutdown_actions().await
+}
+
+#[tokio::test]
+async fn sms_alphanumeric_copy_text_is_secret_unshared_and_expires() -> Result<()> {
+    assert_sms_copy_text_stays_secret("Your code is AB12CD").await
+}
+
+#[tokio::test]
+async fn sms_two_number_copy_text_is_secret_unshared_and_expires() -> Result<()> {
+    assert_sms_copy_text_stays_secret("Tu código es 4821 o 9921").await
+}
+
+#[tokio::test]
+async fn sms_copy_text_expiry_preserves_a_newer_human_copy() -> Result<()> {
+    let actions = Arc::new(SmsActions::default());
+    let (_dir, core, device) = fixture(actions.clone()).await?;
+    core.set_setting("clipboard_mode".into(), "manual".into())
+        .await?;
+    let (tx, mut rx) = mpsc::channel(1);
+    core.receive_test(
+        &core.store,
+        &device,
+        Message::Sms(sms_message("Your code is AB12CD")),
+        &mut None,
+        &tx,
+    )
+    .await?;
+    rx.recv().await;
+    let target = actions.notices.lock().unwrap()[0]
+        .sms_target
+        .clone()
+        .unwrap();
+    core.copy_sms(target, false).await;
+    core.clipboard_test_idle().await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(30)).await;
+    let (_, token) = core.observe_watched_clipboard(false);
+    core.clipboard_test_read(
+        token,
+        Some(crate::ui::clipboard::Content::Text(
+            "newer human copy".into(),
+        )),
+    )
+    .await;
+    core.clipboard_test_idle().await;
+    tokio::time::advance(Duration::from_secs(31)).await;
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::resume();
+    // The old secret's timer must preserve the new human clipboard authority.
+    let _session = admit_ui_test_phone(&core, &device, 1)?;
+    core.share_clipboard(crate::outbox::Targets::Devices(vec![device.clone()]))
+        .await?;
+    let work = core
+        .take_automatic(&device, 1)
+        .expect("newer copy remains shareable");
+    assert!(matches!(work.selection, OutgoingSelection::Text(c) if c.text == "newer human copy"));
+    core.shutdown_actions().await
 }

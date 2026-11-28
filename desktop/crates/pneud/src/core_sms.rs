@@ -22,16 +22,13 @@ impl Core {
     async fn copy_sms_text(
         &self,
         text: String,
-        secret: bool,
         received_at: Option<u64>,
         authority: Option<(ActionScope, ActionOrigin)>,
         store: &Store,
     ) -> Result<bool> {
-        let input = if secret {
-            ClipboardInput::SecretText(sms::SecretText(text, received_at.is_some()))
-        } else {
-            ClipboardInput::Text(text)
-        };
+        // Every SMS copy is sensitive, even when conservative detection cannot
+        // identify a code. Reuse the same markers, sharing guard and expiry.
+        let input = ClipboardInput::SecretText(sms::SecretText(text, received_at.is_some()));
         let token = self.clipboard.token();
         let source = authority
             .as_ref()
@@ -150,7 +147,6 @@ impl Core {
                 match self
                     .copy_sms_text(
                         code.digits.clone(),
-                        true,
                         Some(message.received_at),
                         Some((scope.clone(), origin.clone())),
                         store,
@@ -294,31 +290,20 @@ impl Core {
         } else {
             message.text
         };
-        match self
+        if self
             .copy_sms_text(
-                text.clone(),
-                code.is_some(),
+                text,
                 None,
                 Some((scope, ActionOrigin::captured(&self.store, &target.device))),
                 &self.store,
             )
             .await
+            .is_err()
         {
-            Err(_) => {
-                let _ = self
-                    .actions
-                    .notify_sms(Notice::new("Couldn't copy to clipboard"), 0)
-                    .await;
-            }
-            Ok(true)
-                if code.is_none()
-                    && self.config().clipboard_mode == crate::config::ClipboardMode::Automatic =>
-            {
-                if let Some(offer) = self.automatic_target() {
-                    let _ = self.send_observed_clipboard(offer, text).await;
-                }
-            }
-            _ => {}
+            let _ = self
+                .actions
+                .notify_sms(Notice::new("Couldn't copy to clipboard"), 0)
+                .await;
         }
     }
 }

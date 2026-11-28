@@ -416,21 +416,39 @@ impl Offer {
     }
     pub(crate) async fn clear_if_owned(&mut self) {
         let ticket = self.ticket;
-        let _ = tokio::task::spawn_blocking(move || -> Result<()> {
-            let _clipboard = Clipboard::open(null_mut())?;
-            if writer_owns_clipboard()
-                && copy_memory(unsafe { GetClipboardData(format(INSTALL)?) }, 32)
-                    .ok()
-                    .and_then(|b| super::pasteboard_reader::ticket(&b))
-                    == Some(ticket)
-            {
-                unsafe {
-                    EmptyClipboard();
-                }
-            }
-            Ok(())
+        let result = tokio::task::spawn_blocking(move || {
+            super::windows_clipboard_clear::retry_clear(
+                || unsafe { GetClipboardSequenceNumber() },
+                |sequence| {
+                    let attempt = || -> Result<()> {
+                        let _clipboard = Clipboard::open_until(
+                            null_mut(),
+                            Instant::now() + Duration::from_millis(250),
+                            || unsafe { GetClipboardSequenceNumber() } != sequence,
+                        )?;
+                        // Recheck under the clipboard lock: a new copy always
+                        // wins, including one made while OpenClipboard retried.
+                        if unsafe { GetClipboardSequenceNumber() } != sequence
+                            || !writer_owns_clipboard()
+                        {
+                            return Ok(());
+                        }
+                        let marker = copy_memory(unsafe { GetClipboardData(format(INSTALL)?) }, 32)?;
+                        if super::pasteboard_reader::ticket(&marker) != Some(ticket) {
+                            return Ok(());
+                        }
+                        ensure!(unsafe { EmptyClipboard() } != 0, "clear secret clipboard");
+                        Ok(())
+                    };
+                    attempt().is_ok()
+                },
+                std::thread::sleep,
+            )
         })
         .await;
+        if !matches!(result, Ok(true)) {
+            eprintln!("pneud: secret clipboard clearing exhausted retries");
+        }
     }
     pub(crate) async fn stop(&mut self) {
         self.canceled.store(true, Ordering::SeqCst);

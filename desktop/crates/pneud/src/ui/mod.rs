@@ -58,6 +58,8 @@ pub mod window;
 #[cfg(any(target_os = "linux", windows))]
 mod window_process;
 #[cfg(any(windows, test))]
+mod windows_clipboard_clear;
+#[cfg(any(windows, test))]
 mod windows_clipboard_content;
 #[cfg(windows)]
 mod windows_close;

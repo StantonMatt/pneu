@@ -66,6 +66,23 @@ fn fragment(word: &str) -> bool {
 /// Scanning whole numeric expressions prevents recovering a suffix of a phone,
 /// date, amount or RUT after rejecting its prefix.
 pub fn detect(text: &str) -> Option<Code> {
+    let (candidates, expressions) = code_candidates(text);
+    let first = candidates.first()?.clone();
+    if candidates.iter().any(|value| value != &first) {
+        return None;
+    }
+    Some(Code {
+        ranges: expressions
+            .into_iter()
+            .filter_map(|(value, range)| (value == first).then_some(range))
+            .collect(),
+        digits: first,
+    })
+}
+
+// Keep ambiguous notification masking subject to exactly the detector's
+// keyword, numeric-expression and context exclusions.
+fn code_candidates(text: &str) -> (Vec<String>, Vec<(String, Range<usize>)>) {
     let bytes = text.as_bytes();
     let all_words: Vec<_> = text
         .split_word_bound_indices()
@@ -90,7 +107,7 @@ pub fn detect(text: &str) -> Option<Code> {
         })
         .collect();
     if keys.is_empty() {
-        return None;
+        return (Vec::new(), Vec::new());
     }
     let mut candidates: Vec<String> = Vec::new();
     let mut expressions = Vec::new();
@@ -184,27 +201,27 @@ pub fn detect(text: &str) -> Option<Code> {
         }
         candidates.push(digits);
     }
-    let first = candidates.first()?.clone();
-    if candidates.iter().any(|value| value != &first) {
-        return None;
-    }
-    Some(Code {
-        ranges: expressions
-            .into_iter()
-            .filter_map(|(value, range)| (value == first).then_some(range))
-            .collect(),
-        digits: first,
-    })
+    (candidates, expressions)
 }
+
 pub fn clean(text: &str) -> String {
     text.chars().filter(|c| (!c.is_control() || *c=='\n') && !matches!(*c,'\u{061c}'|'\u{200e}'|'\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')).collect()
 }
 pub fn masked(text: &str, code: Option<&Code>) -> String {
+    let ambiguous_ranges;
+    let ranges = if let Some(code) = code {
+        &code.ranges
+    } else {
+        let (candidates, expressions) = code_candidates(text);
+        ambiguous_ranges = expressions
+            .into_iter()
+            .filter_map(|(value, range)| candidates.contains(&value).then_some(range))
+            .collect::<Vec<_>>();
+        &ambiguous_ranges
+    };
     text.char_indices()
         .map(|(at, c)| {
-            if c.is_ascii_digit()
-                && code.is_some_and(|code| code.ranges.iter().any(|r| r.contains(&at)))
-            {
+            if c.is_ascii_digit() && ranges.iter().any(|r| r.contains(&at)) {
                 '•'
             } else {
                 c
@@ -303,6 +320,29 @@ mod tests {
                 expected,
                 "{text}"
             );
+        }
+    }
+    #[test]
+    fn ambiguous_candidates_are_masked_without_relaxing_detection() {
+        for (text, expected) in [
+            ("Tu código es 4821 o 9921", "Tu código es •••• o ••••"),
+            ("OTP 7731-22 o 482 913", "OTP ••••-•• o ••• •••"),
+            ("4821 o 9921", "4821 o 9921"),
+            (
+                "Código postal 8320000 o 1234567",
+                "Código postal 8320000 o 1234567",
+            ),
+            (
+                "Código 2500 CLP o tarjeta terminada en 1234",
+                "Código 2500 CLP o tarjeta terminada en 1234",
+            ),
+            (
+                "Código 12-05-2026 o +56987654321",
+                "Código 12-05-2026 o +56987654321",
+            ),
+        ] {
+            assert!(detect(text).is_none());
+            assert_eq!(masked(text, None), expected);
         }
     }
     #[test]

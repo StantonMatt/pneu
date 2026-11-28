@@ -2476,19 +2476,21 @@ mod sms_marker_tests {
     #[test]
     fn sms_secret_offer_carries_history_exclusion_and_origin() -> Result<()> {
         use wl_clipboard_rs::copy::{MimeType, Source};
-        let sources =
-            clipboard_sources("application/x-pneu-secret-text".into(), b"482913".to_vec())?;
-        assert!(sources.iter().any(|s| s.mime_type
-            == MimeType::Specific("x-kde-passwordManagerHint".into())
-            && matches!(&s.source,Source::Bytes(b) if b.as_ref()==b"secret")));
-        assert!(
-            sources.iter().any(
+        for text in ["482913", "Your code is AB12CD", "Tu código es 4821 o 9921"] {
+            let sources = clipboard_sources(
+                "application/x-pneu-secret-text".into(),
+                text.as_bytes().to_vec(),
+            )?;
+            assert!(sources.iter().any(|s| s.mime_type
+                == MimeType::Specific("x-kde-passwordManagerHint".into())
+                && matches!(&s.source,Source::Bytes(b) if b.as_ref()==b"secret")));
+            assert!(sources.iter().any(
                 |s| s.mime_type == MimeType::Specific(crate::ui::clipboard::ORIGIN_MIME.into())
-            )
-        );
-        assert!(sources.iter().any(|s| s.mime_type
-            == MimeType::Specific("text/plain;charset=utf-8".into())
-            && matches!(&s.source,Source::Bytes(b) if b.as_ref()==b"482913")));
+            ));
+            assert!(sources.iter().any(|s| s.mime_type
+                == MimeType::Specific("text/plain;charset=utf-8".into())
+                && matches!(&s.source,Source::Bytes(b) if b.as_ref()==text.as_bytes())));
+        }
         Ok(())
     }
 }
