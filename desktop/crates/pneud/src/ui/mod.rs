@@ -58,6 +58,8 @@ pub mod window;
 #[cfg(any(target_os = "linux", windows))]
 mod window_process;
 #[cfg(any(windows, test))]
+mod windows_clipboard_clear;
+#[cfg(any(windows, test))]
 mod windows_clipboard_content;
 #[cfg(windows)]
 mod windows_close;
@@ -93,6 +95,8 @@ pub struct Snapshot {
     /// Local UI hint only. Never a separate clipboard publication or log event.
     #[serde(default)]
     pub pairing_clipboard: Option<String>,
+    #[serde(default)]
+    pub sms_available: bool,
     #[serde(default)]
     pub pairing_clipboard_revision: u64,
     #[serde(default)]
@@ -460,6 +464,10 @@ pub(crate) fn captured_authorities(snapshot: &Snapshot) -> Vec<crate::outbox::Au
 }
 #[derive(Clone, Debug)]
 pub enum Command {
+    CopySms {
+        target: crate::sms::Target,
+        code: bool,
+    },
     RetryTransfer {
         operation: pneu_proto::Id,
         artifact: pneu_proto::Id,
