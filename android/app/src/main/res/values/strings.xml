@@ -269,4 +269,10 @@
     <string name="alert_sms_text">SMS access was turned off</string>
     <string name="sms_disclosure_title">Send SMS to your computers?</string>
     <string name="sms_disclosure_text">Pneu reads new SMS and sends the sender and text to your paired computers, even in the background. Codes are copied to the computer\'s clipboard. Messages aren\'t saved.</string>
+    <string name="sms_disclosure_text_17">Pneu reads new SMS and sends the sender and text to your paired computers, even in the background. Codes are copied to the computer\'s clipboard. Messages aren\'t saved. To get codes, Android then asks you to link a computer.</string>
+    <string name="perm_sms_codes">SMS codes</string>
+    <string name="action_link">Link</string>
+    <string name="sms_codes_unlinked">Can\'t get codes</string>
+    <string name="banner_sms_codes">Pneu can\'t get SMS codes</string>
+    <string name="sms_companion_not_found">Couldn\'t find your computer. Turn on Bluetooth on the phone and make the computer visible in its Bluetooth settings.</string>
 </resources>

@@ -99,6 +99,7 @@ device and recipient surfaces live in
 Setup and the later Permissions and battery screen cover:
 
 - Notifications.
+- SMS access when SMS messages is enabled, plus an Android 17+ app-level SMS codes row (Link or a check) when a computer is paired. Missing code access adds a Home banner and health issue, without a system alert.
 - Photos and videos, with full access for automatic capture. The disclosure
   explains background sending to paired computers.
 - Local network access when the permission applies.
@@ -140,14 +141,14 @@ and [DeviceScreens.kt](../../android/app/src/main/java/io/github/stantonmatt/pne
 
 | Group | Controls and new-install defaults |
 | --- | --- |
-| Send automatically | Screenshots on; Camera photos and Screen recordings off |
+| Send automatically | Screenshots on; Camera photos, Screen recordings and SMS messages off |
 | Sharing | Show in share sheet on; Choose devices each time off |
 | Clipboard | Send button in notification on |
 | Connection | Direct on home Wi-Fi, Tailscale when away and Use mobile data on; Send originals on mobile data and Queue for offline devices off |
 | This phone | Name, Quick Settings tiles on, Permissions and battery, Privacy policy and version |
 
 At least one of Wi-Fi and Tailscale stays enabled. Media toggles recheck required
-access. Per-computer Send clipboard, Receive clipboard and Automatic sending
+access. On Android 17+, the SMS disclosure adds Android's one-time computer link after a new SMS grant. An unlinked SMS row says Can't get codes (SMS access is off takes priority); turning SMS off keeps the link, and unpairing the last computer removes it. The system classic Bluetooth list requires the computer to be visible in Bluetooth settings. Per-computer Send clipboard, Receive clipboard and Automatic sending
 switches live on the device page, with pending changes labeled until reconnect.
 Unpair confirmation concerns that computer and its waiting deliveries.
 
