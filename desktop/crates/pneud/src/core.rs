@@ -381,11 +381,11 @@ impl ActionQueue {
             }
         } else if origin.mesh && metadata.kind != FileKind::ClipboardImage {
             store
-                // SMS codes advance only the actor's session register. Include
-                // it when reserving a later group's BEGIN clock.
+                // SMS codes use session-only ordering. Include accepted copies
+                // still in flight when reserving a later group's BEGIN clock.
                 .allocate_clipboard_clock(
                     origin.device.clone(),
-                    clipboard.register().await?,
+                    clipboard.ordering_floor().await?,
                     |_| Ok(()),
                 )
                 .await?
@@ -6215,6 +6215,9 @@ mod tests {
         secrets: Mutex<Vec<String>>,
         offers: Mutex<Vec<Vec<PathBuf>>>,
         opened: Mutex<Vec<PathBuf>>,
+        block_secret_install: AtomicBool,
+        secret_install_started: Notify,
+        secret_install_release: Notify,
     }
     #[cfg(target_os = "linux")]
     #[async_trait::async_trait]
@@ -6239,6 +6242,10 @@ mod tests {
             use crate::actions::ClipboardInput;
             let paths = match offer.input() {
                 ClipboardInput::SecretText(text) => {
+                    if self.block_secret_install.load(Ordering::SeqCst) {
+                        self.secret_install_started.notify_one();
+                        self.secret_install_release.notified().await;
+                    }
                     self.secrets.lock().unwrap().push(text.0.clone());
                     return Ok(());
                 }
@@ -6264,6 +6271,79 @@ mod tests {
             .unwrap();
         job.clipboard_order = Some(order);
         job.clipboard_files = files;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn received_file_group_starts_above_sms_still_being_installed() -> Result<()> {
+        for later_local_copy in [false, true] {
+            let actions = Arc::new(ReceivedClipboardOffers::default());
+            actions.block_secret_install.store(true, Ordering::SeqCst);
+            let (dir, core, device) = fixture(actions.clone()).await?;
+            let _session = admit_ui_test_phone(&core, &device, 1)?;
+            let mut job = received_clipboard_job(dir.path())?;
+            job.scope = core.action_scope.lock().unwrap()[&device].clone();
+            job.origin.device = device.clone();
+            job.metadata.mime = "application/pdf".into();
+            job.metadata.hlc = None;
+            job.path = dir.path().join("document.pdf");
+            std::fs::write(&job.path, b"synthetic PDF")?;
+            job.file = ReceivedFile::open(&job.path)?;
+            let queue = ActionQueue::default();
+            let mut message = sms_message("OTP 482913");
+            message.received_at += 5_000;
+            let (tx, mut rx) = mpsc::channel(10);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let mut transfer = None;
+                let (received, ()) = tokio::join!(
+                    core.receive_test(
+                        &core.store,
+                        &device,
+                        Message::Sms(message),
+                        &mut transfer,
+                        &tx,
+                    ),
+                    async {
+                        actions.secret_install_started.notified().await;
+                        assert!(actions.secrets.lock().unwrap().is_empty());
+                        // FILE_BEGIN reserves its clock while the older SMS is
+                        // accepted, but has not yet reached the OS register.
+                        begin_received_job(&core, &queue, &mut job).await;
+                        actions.secret_install_release.notify_one();
+                    }
+                );
+                received
+            })
+            .await??;
+            assert!(matches!(rx.recv().await, Some(Message::Ack(_))));
+            assert_eq!(*actions.secrets.lock().unwrap(), vec!["482913"]);
+
+            if later_local_copy {
+                let (_, token) = core.observe_watched_clipboard(false);
+                core.clipboard_test_read(
+                    token,
+                    Some(crate::ui::clipboard::Content::Text(
+                        "later human copy".into(),
+                    )),
+                )
+                .await;
+            }
+            queue.push(job);
+            let completed = queue.pending.lock().unwrap().automatic.take().unwrap();
+            core.file_actions(&completed, false, DesktopAction::Automatic)
+                .await;
+            if later_local_copy {
+                assert!(actions.offers.lock().unwrap().is_empty());
+            } else {
+                assert_eq!(
+                    *actions.offers.lock().unwrap(),
+                    vec![vec![completed.path.clone()]],
+                    "new group lost to an older in-flight code"
+                );
+            }
+            core.shutdown_actions().await?;
+        }
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]

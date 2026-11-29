@@ -687,6 +687,9 @@ non-clipboard file saving and notifications continue. This missing-stamp rule
 applies to images; ordinary files may be offered as local file references without
 a sender stamp. A Linux received-file group retains its first file's ordering
 key (the BEGIN stamp, or receive-start time for an unclocked regular file).
+On mesh links, the receive-start clock is reserved above both the applied register
+and clocks of previously accepted clipboard operations still in flight, including
+SMS codes.
 Expanding that same group is allowed at the same key only while it remains the
 current clipboard value; it must never overwrite a newer local or remote copy.
 For an image file that did

@@ -37,7 +37,7 @@ pub(in crate::core) enum Message {
     ),
     InstallMarker(Ticket, oneshot::Sender<bool>),
     #[cfg(target_os = "linux")]
-    Register(oneshot::Sender<Option<Key>>),
+    OrderingFloor(oneshot::Sender<Option<Key>>),
     Submit(Operation, Box<Request>, tokio::sync::OwnedSemaphorePermit),
     ReadHandle(Token, Arc<std::sync::atomic::AtomicBool>),
     #[cfg(test)]
@@ -65,10 +65,10 @@ impl Handle {
         )
     }
     #[cfg(target_os = "linux")]
-    pub async fn register(&self) -> Result<Option<Key>> {
+    pub async fn ordering_floor(&self) -> Result<Option<Key>> {
         let (tx, rx) = oneshot::channel();
         self.tx
-            .send(Message::Register(tx))
+            .send(Message::OrderingFloor(tx))
             .map_err(|_| anyhow!("clipboard actor stopped"))?;
         rx.await.map_err(|_| anyhow!("clipboard actor stopped"))
     }
@@ -817,7 +817,7 @@ pub(in crate::core) async fn run(
                         if current {Event::Installed(ticket)} else {continue;}
                     }
                     #[cfg(target_os = "linux")]
-                    Message::Register(reply)=>{let _=reply.send(driver.state.register.clone());continue;}
+                    Message::OrderingFloor(reply)=>{let _=reply.send(driver.state.ordering_floor());continue;}
                     Message::ReadHandle(token,cancel)=>{driver.reads.insert(token,cancel);continue;}
                     Message::Submit(mut operation,request,permit)=>{
                         operation.payload=Some(Arc::new(Payload::Input(request.input.clone())));

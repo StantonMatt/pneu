@@ -299,6 +299,22 @@ pub(super) struct State {
     shutdown: bool,
 }
 impl State {
+    #[cfg(target_os = "linux")]
+    pub fn ordering_floor(&self) -> Option<Key> {
+        // BEGIN must follow accepted work even before its OS write completes.
+        // Keep the applied register unchanged until installation succeeds.
+        self.register
+            .iter()
+            .chain(
+                self.queue
+                    .iter()
+                    .chain(self.clocking.iter())
+                    .chain(self.installing.iter().map(|i| &i.operation))
+                    .filter_map(|operation| operation.key.as_ref()),
+            )
+            .max()
+            .cloned()
+    }
     pub fn seed_tickets(&mut self, seed: Ticket) {
         self.next_ticket = seed;
     }
