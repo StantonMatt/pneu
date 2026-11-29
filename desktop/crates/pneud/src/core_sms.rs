@@ -46,6 +46,7 @@ impl Core {
             offer: None,
             received: true,
             legacy: false,
+            file_group: None,
             restore: false,
             repair: false,
             observation: None,

@@ -36,6 +36,8 @@ pub(in crate::core) enum Message {
         tokio::sync::OwnedSemaphorePermit,
     ),
     InstallMarker(Ticket, oneshot::Sender<bool>),
+    #[cfg(target_os = "linux")]
+    OrderingFloor(oneshot::Sender<Option<Key>>),
     Submit(Operation, Box<Request>, tokio::sync::OwnedSemaphorePermit),
     ReadHandle(Token, Arc<std::sync::atomic::AtomicBool>),
     #[cfg(test)]
@@ -61,6 +63,14 @@ impl Handle {
             },
             rx,
         )
+    }
+    #[cfg(target_os = "linux")]
+    pub async fn ordering_floor(&self) -> Result<Option<Key>> {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send(Message::OrderingFloor(tx))
+            .map_err(|_| anyhow!("clipboard actor stopped"))?;
+        rx.await.map_err(|_| anyhow!("clipboard actor stopped"))
     }
     pub fn token(&self) -> Token {
         self.sequence.fetch_add(1, Ordering::Relaxed)
@@ -260,6 +270,12 @@ impl Driver {
                                             anyhow::bail!("sensitive clipboard cannot be shared")
                                         }
                                         Payload::Content(content) => content.clone(),
+                                        #[cfg(target_os = "linux")]
+                                        Payload::Input(ClipboardInput::Files(_)) => {
+                                            anyhow::bail!(
+                                                "file references are not clipboard sync content"
+                                            )
+                                        }
                                         Payload::Input(ClipboardInput::Text(text)) => {
                                             Content::Text(text.clone())
                                         }
@@ -468,6 +484,15 @@ impl Driver {
                             handle.event(Event::Prepared {
                                 ticket,
                                 hashes: fingerprint_key.hashes(&prepared.hashes),
+                                // File aliases are part of the physical offer. Repairs
+                                // must retain these exact paths and their lifetime.
+                                payload: match prepared.input() {
+                                    #[cfg(target_os = "linux")]
+                                    ClipboardInput::Files(_) => {
+                                        Some(Arc::new(Payload::Input(prepared.input().clone())))
+                                    }
+                                    _ => None,
+                                },
                             });
                             let commit = tokio::select! {biased;
                                 _=stopped.changed()=>false,
@@ -791,6 +816,8 @@ pub(in crate::core) async fn run(
                         let _=reply.send(current);
                         if current {Event::Installed(ticket)} else {continue;}
                     }
+                    #[cfg(target_os = "linux")]
+                    Message::OrderingFloor(reply)=>{let _=reply.send(driver.state.ordering_floor());continue;}
                     Message::ReadHandle(token,cancel)=>{driver.reads.insert(token,cancel);continue;}
                     Message::Submit(mut operation,request,permit)=>{
                         operation.payload=Some(Arc::new(Payload::Input(request.input.clone())));
