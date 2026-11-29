@@ -1,6 +1,6 @@
 # <img src="docs/design/v2/assets/pneu.svg" width="64" height="64" alt="Pneu icon"> Pneu
 
-Send files and share clipboard text between your phone and computers. Optionally forward new Android SMS and copy one-time codes on your computers.
+Send files and share clipboard text between your phone and computers. Optionally forward new Android SMS and copy one-time codes on your computers. On Android 17+, receiving codes needs a one-time Android computer link; make the computer visible in its Bluetooth settings while linking.
 
 [Download Pneu](https://stantonmatt.github.io/pneu/).
 
