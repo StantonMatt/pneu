@@ -240,6 +240,11 @@ class AppGraph(val context: Context,val preferences: Preferences=Preferences(con
         if(binding==null || !binding.matches(current))null else body()
     }
     internal suspend fun <T> withBindingLifecycle(body:suspend ()->T):T=bindingMutex.withLock {body()}
+    /** Drops the SMS code link when no computer is paired. The lock keeps a pairing that is
+     * finishing now from being read stale. Unpair already holds the lock and calls the inner check. */
+    internal suspend fun recheckSmsLink()=withBindingLifecycle {
+        PostCommit.maintainSuspending {io.github.stantonmatt.pneu.features.SmsCompanionLinks.removeIfUnpaired(context,preferences.read())}
+    }
     /** Connection admission and deferred effects share the binding lifecycle lock. */
     internal suspend fun <T> withAuthority(authority:CapturedAuthority,body:suspend ()->T):T?=withBinding(authority.binding) {
         if(authority.stillValid(preferences.read(),connection.generation(authority.binding)))body() else null
@@ -411,7 +416,7 @@ class AppGraph(val context: Context,val preferences: Preferences=Preferences(con
                 catch(e:CancellationException) {throw e}
                 catch(e:Exception) {android.util.Log.w("PneuInitialize",e.javaClass.simpleName);delay(2000)}
             }
-            withBindingLifecycle {PostCommit.maintainSuspending {io.github.stantonmatt.pneu.features.SmsCompanionLinks.removeIfUnpaired(context,preferences.read())}}
+            recheckSmsLink()
             try {receivedFiles.recover();clipboard.reconcile();reconcileDelivery();recoverOutgoing()}
             catch(e:CancellationException) {throw e}
             catch(e:Exception) {android.util.Log.w("PneuRecovery",e.javaClass.simpleName)}
