@@ -178,4 +178,28 @@ class SmsCompanionDeviceTest {
         compose.onNodeWithText(context.getString(R.string.sms_companion_not_found)).assertDoesNotExist()
         compose.onNodeWithText("Link").assertIsEnabled()
     }
+
+    @Test fun d_linkCheckWaitsForAPairingThatIsFinishing() = runBlocking<Unit> {
+        app.preferences.store.edit {PeerRegistry.write(it,emptyList())}
+        app.prefs.first {it.devices.isEmpty()}
+        val output=device.executeShellCommand("cmd companiondevice associate 0 ${context.packageName} 02:00:00:00:48:29")
+        assertFalse(output,output.contains("Exception"))
+        assertEquals(1,manager.myAssociations.size)
+        val locked=CompletableDeferred<Unit>()
+        val finish=CompletableDeferred<Unit>()
+        // A pairing holds the binding lock and commits its computer only when told to.
+        val pairing=launch(Dispatchers.IO) {app.withBindingLifecycle {
+            locked.complete(Unit)
+            finish.await()
+            app.preferences.store.edit {PeerRegistry.write(it,listOf(computer))}
+        }}
+        locked.await()
+        val check=launch(Dispatchers.IO) {app.recheckSmsLink()}
+        // Unlocked, the check would read no computers and remove the link right away.
+        assertNull(withTimeoutOrNull(1000) {check.join()})
+        assertEquals(1,manager.myAssociations.size)
+        finish.complete(Unit)
+        pairing.join();check.join()
+        assertEquals(1,manager.myAssociations.size)
+    }
 }
