@@ -411,7 +411,7 @@ class AppGraph(val context: Context,val preferences: Preferences=Preferences(con
                 catch(e:CancellationException) {throw e}
                 catch(e:Exception) {android.util.Log.w("PneuInitialize",e.javaClass.simpleName);delay(2000)}
             }
-            PostCommit.maintainSuspending {io.github.stantonmatt.pneu.features.SmsCompanionLinks.removeIfUnpaired(context,preferences.read())}
+            withBindingLifecycle {PostCommit.maintainSuspending {io.github.stantonmatt.pneu.features.SmsCompanionLinks.removeIfUnpaired(context,preferences.read())}}
             try {receivedFiles.recover();clipboard.reconcile();reconcileDelivery();recoverOutgoing()}
             catch(e:CancellationException) {throw e}
             catch(e:Exception) {android.util.Log.w("PneuRecovery",e.javaClass.simpleName)}
