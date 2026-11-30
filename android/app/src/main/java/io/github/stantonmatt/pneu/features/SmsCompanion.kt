@@ -85,9 +85,13 @@ internal class SmsCompanionModel(application: Application) : AndroidViewModel(ap
                     override fun onAssociationCreated(associationInfo: AssociationInfo) {
                         if (current != attempt) return
                         viewModelScope.launch {
-                            // Recheck durable pairs if the last unpair raced the system dialog.
+                            // Recheck durable pairs if the last unpair raced the system dialog. The
+                            // binding lock keeps a pairing that finishes now from being read stale.
                             val context = getApplication<Application>()
-                            PostCommit.maintainSuspending { SmsCompanionLinks.removeIfUnpaired(context, context.graph.preferences.read()) }
+                            val graph = context.graph
+                            graph.withBindingLifecycle {
+                                PostCommit.maintainSuspending { SmsCompanionLinks.removeIfUnpaired(context, graph.preferences.read()) }
+                            }
                             pending = null; busy = false; failed = false; refresh()
                         }
                     }
