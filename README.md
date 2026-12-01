@@ -1,6 +1,6 @@
 # <img src="docs/design/v2/assets/pneu.svg" width="64" height="64" alt="Pneu icon"> Pneu
 
-Send files and share clipboard text between your phone and computers.
+Send files and share clipboard text between your phone and computers. Optionally forward new Android SMS and copy one-time codes on your computers. On Android 17+, receiving codes needs a one-time Android computer link; make the computer visible in its Bluetooth settings while linking.
 
 [Download Pneu](https://stantonmatt.github.io/pneu/).
 
@@ -113,9 +113,9 @@ Open **Settings** in the desktop window or Android app. Select a device to chang
 | Include images | On |
 | Choose devices each time | Off |
 | Queue for offline devices | Off |
-| Save to folder | On (`~/Pictures/Pneu` on Linux, `~/Downloads/Pneu` on Mac, `Downloads\Pneu` on Windows) |
+| Save to folder | On (Linux: system pictures folder + `Pneu`, e.g. `~/Pictures/Pneu` or `~/Imágenes/Pneu`; Mac: `~/Downloads/Pneu`; Windows: `Downloads\Pneu`) |
 | Show notifications | On |
-| Copy images to clipboard | On |
+| Copy received files to clipboard (Linux) / Copy images to clipboard (macOS/Windows) | On |
 | Open in image viewer / Open in Preview | Off |
 | Open at login (Mac / packaged Windows) | On at first installation/open on Mac; enabled in the Windows package |
 

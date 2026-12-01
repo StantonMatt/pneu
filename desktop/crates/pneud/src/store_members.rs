@@ -728,6 +728,7 @@ impl Store {
                 *epochs = generations;
                 for id in &delta.removed {
                     policy.remove(id);
+                    s.sms_activated.lock().expect("SMS activation").remove(id);
                     s.settings_generations
                         .lock()
                         .expect("settings generations")

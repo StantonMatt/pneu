@@ -187,6 +187,7 @@ impl Phone {
                     &mut tls,
                     &Message::Hello(Hello {
                         setup: None,
+                        sms_activated: None,
                         role: None,
                         addresses: None,
                         version: 1,
@@ -657,6 +658,7 @@ mod tests {
                     &mut tls,
                     &Message::Hello(Hello {
                         setup: None,
+                        sms_activated: None,
                         version: 1,
                         device_id: local,
                         name: "forged PC".into(),
@@ -770,6 +772,7 @@ mod tests {
                 &mut tls,
                 &Message::Hello(Hello {
                     setup: None,
+                    sms_activated: None,
                     role: None,
                     addresses: None,
                     version: 1,

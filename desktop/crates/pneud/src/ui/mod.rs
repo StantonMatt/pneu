@@ -65,6 +65,8 @@ pub mod window;
 mod window_process;
 pub(crate) mod window_setup;
 #[cfg(any(windows, test))]
+mod windows_clipboard_clear;
+#[cfg(any(windows, test))]
 mod windows_clipboard_content;
 #[cfg(windows)]
 mod windows_close;
@@ -131,6 +133,8 @@ pub struct Snapshot {
     /// Local UI hint only. Never a separate clipboard publication or log event.
     #[serde(default)]
     pub pairing_clipboard: Option<String>,
+    #[serde(default)]
+    pub sms_available: bool,
     #[serde(default)]
     pub pairing_clipboard_revision: u64,
     #[serde(default)]
@@ -511,6 +515,8 @@ impl Toggle {
         match self {
             Self::Save => "Save to Folder",
             Self::Notifications => "Show Notifications",
+            // Only Linux copies non-image files; elsewhere this stays images-only.
+            Self::CopyImages if cfg!(target_os = "linux") => "Copy Received Files to Clipboard",
             Self::CopyImages => "Copy Images to Clipboard",
             Self::Viewer => "Open in Image Viewer",
             Self::Clipboard => "Send Clipboard to Phone",
@@ -572,6 +578,10 @@ pub enum Command {
     SetupDecision {
         requests: Vec<window_setup::Decision>,
         allow: bool,
+    },
+    CopySms {
+        target: crate::sms::Target,
+        code: bool,
     },
     RetryTransfer {
         operation: pneu_proto::Id,
@@ -647,6 +657,15 @@ mod tests {
         assert!(!ui.lock().unwrap().scope_refresh.contains_key(&device));
     }
 
+    #[test]
+    fn copy_label_names_files_only_where_files_are_copied() {
+        let expected = if cfg!(target_os = "linux") {
+            "Copy Received Files to Clipboard"
+        } else {
+            "Copy Images to Clipboard"
+        };
+        assert_eq!(Toggle::CopyImages.label(), expected);
+    }
     #[test]
     fn icons_and_status_precedence() {
         let mut s = Snapshot::default();

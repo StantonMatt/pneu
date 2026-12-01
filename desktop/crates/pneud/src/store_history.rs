@@ -276,6 +276,9 @@ impl Store {
             let _gate = gate;
             let items = (|| {
                 let (text, bytes) = match input {
+                    ClipboardInput::SecretText(_) => return load(c, &folder),
+                    #[cfg(target_os = "linux")]
+                    ClipboardInput::Files(_) => return load(c, &folder),
                     ClipboardInput::Text(t) => (Some(t), None),
                     ClipboardInput::Formats { png, .. } => (None, Some(png)),
                     ClipboardInput::Bytes { bytes, .. } => (None, Some(bytes)),
@@ -549,6 +552,42 @@ mod tests {
                 store.history_capture().unwrap(),
             )
             .await
+    }
+    #[tokio::test]
+    async fn installed_v5_store_adds_sms_tables_without_losing_pinned_history() -> Result<()> {
+        let dir = crate::test_support::scratch()?;
+        let path = dir.path().join("state.sqlite3");
+        let expected = {
+            let store = Store::open(&path)?;
+            store.history_configure(true, true).await?;
+            record(&store, "keep this pinned copy", Some("Phone")).await?;
+            store
+                .history_pin(store.history_items()[0].id.clone(), true)
+                .await?;
+            // Installed November stores are already v5 and predate SMS tables.
+            store.locked(|c| {
+                c.execute_batch("DROP TABLE sms_support; DROP TABLE sms_activated;")?;
+                assert_eq!(
+                    c.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))?,
+                    5
+                );
+                Ok(())
+            })?;
+            store.history_items()
+        };
+        let store = Store::open(&path)?;
+        store.history_configure(true, true).await?;
+        assert_eq!(store.history_items(), expected);
+        store.locked(|c| {
+            assert_eq!(
+                c.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))?,
+                5
+            );
+            c.prepare("SELECT device,supported FROM sms_support")?;
+            c.prepare("SELECT device FROM sms_activated")?;
+            Ok(())
+        })?;
+        Ok(())
     }
     #[test]
     fn search_folds_case_accents_whitespace_and_full_unicode_case() {

@@ -1,6 +1,6 @@
 //! NSPasteboard adapter for the existing clipboard actor. AppKit owns installed
-//! bytes, so there is no serving helper to keep alive. Only the watcher confirms
-//! install tickets; writeObjects success is not an actor completion witness.
+//! bytes, so there is no serving helper to keep alive. Ordinary received writes
+//! require watcher confirmation; RAM-only SMS secrets confirm native success.
 use anyhow::{Result, ensure};
 use objc2::{rc::autoreleasepool, runtime::ProtocolObject};
 use objc2_app_kit::{NSPasteboard, NSPasteboardItem, NSPasteboardWriting};
@@ -19,6 +19,8 @@ pub use crate::ui::clipboard_content::MAX_IMAGE;
 // Updated only after the corresponding observation has entered the actor's
 // ordered mailbox. An unobserved change must also invalidate a pending install.
 static OBSERVED_COUNT: AtomicIsize = AtomicIsize::new(-1);
+// Only our own native secret transaction may bypass a marker-only observation.
+static SECRET_COUNT: AtomicIsize = AtomicIsize::new(-1);
 pub(crate) fn observed_count() -> isize {
     OBSERVED_COUNT.load(Ordering::SeqCst)
 }
@@ -92,6 +94,8 @@ pub(crate) struct Offer {
     ticket: u128,
     expected_count: Option<isize>,
     authority: Option<Box<dyn Fn() -> bool + Send + Sync>>,
+    secret: bool,
+    installed: std::cell::Cell<Option<isize>>,
 }
 impl Offer {
     #[cfg(test)]
@@ -106,6 +110,13 @@ impl Offer {
         use crate::actions::ClipboardInput;
         let mut representations = Vec::new();
         match input {
+            ClipboardInput::SecretText(t) => {
+                ensure!(
+                    text(t.0.as_bytes().to_vec()).is_some(),
+                    "invalid clipboard text"
+                );
+                representations.push((TEXT.into(), t.0.as_bytes().to_vec()));
+            }
             ClipboardInput::Text(t) => {
                 ensure!(
                     text(t.as_bytes().to_vec()).is_some(),
@@ -138,6 +149,8 @@ impl Offer {
             ticket,
             expected_count: None,
             authority: None,
+            secret: matches!(input, ClipboardInput::SecretText(_)),
+            installed: std::cell::Cell::new(None),
         })
     }
     pub(crate) fn guard_count(&mut self, count: isize) {
@@ -155,6 +168,23 @@ impl Offer {
             .map(|(_, bytes)| Sha256::digest(bytes).into())
             .collect()
     }
+    pub(crate) async fn clear_if_owned(&mut self) {
+        autoreleasepool(|_| {
+            let _publication = super::pasteboard_reader::PUBLICATION.lock().unwrap();
+            let pb = NSPasteboard::generalPasteboard();
+            if self.installed.get() == Some(pb.changeCount())
+                && pb
+                    .dataForType(&NSString::from_str(ORIGIN_MIME))
+                    .and_then(|d| ticket(&d.to_vec()))
+                    == Some(self.ticket)
+            {
+                // AppKit has no conditional clear; narrow the remaining race.
+                if self.installed.get() == Some(pb.changeCount()) {
+                    pb.clearContents();
+                }
+            }
+        });
+    }
     pub(crate) fn install(&self) -> Result<()> {
         self.install_with(|| {})
     }
@@ -171,6 +201,17 @@ impl Offer {
                     item.setData_forType(&NSData::with_bytes(bytes), &NSString::from_str(uti)),
                     "cannot prepare pasteboard type"
                 );
+            }
+            if self.secret {
+                for marker in [
+                    "org.nspasteboard.ConcealedType",
+                    "org.nspasteboard.TransientType",
+                ] {
+                    ensure!(
+                        item.setData_forType(&NSData::with_bytes(&[]), &NSString::from_str(marker)),
+                        "cannot prepare secret marker"
+                    );
+                }
             }
             ensure!(
                 item.setData_forType(
@@ -199,6 +240,9 @@ impl Offer {
                 pb.writeObjects(&NSArray::from_slice(&[writing])),
                 "clipboard access not allowed or pasteboard write rejected"
             );
+            let installed = pb.changeCount();
+            self.installed.set(Some(installed));
+            SECRET_COUNT.store(if self.secret { installed } else { -1 }, Ordering::SeqCst);
             Ok(())
         })
     }
@@ -371,12 +415,23 @@ fn poll(
     if let Some(initial) = snapshot {
         let class = classify(access, &types);
         let marker = types.iter().any(|t| t == ORIGIN_MIME);
-        if class == Classification::Sensitive && !marker {
-            pending.take();
-            invalidate(core);
-            // Metadata still establishes a local generation; no payload read.
-            OBSERVED_COUNT.store(count, Ordering::SeqCst);
-            return;
+        if class == Classification::Sensitive {
+            // Secret writes report native success directly; never read payload.
+            if marker
+                && count == SECRET_COUNT.load(Ordering::SeqCst)
+                && types.iter().any(|t| t == "org.nspasteboard.TransientType")
+            {
+                pending.take();
+                OBSERVED_COUNT.store(count, Ordering::SeqCst);
+                return;
+            }
+            // Received sensitive content still confirms its marker-only read.
+            if !marker {
+                pending.take();
+                invalidate(core);
+                OBSERVED_COUNT.store(count, Ordering::SeqCst);
+                return;
+            }
         }
         if initial && !marker {
             // Establish the baseline without reading or publishing the

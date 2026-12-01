@@ -23,6 +23,8 @@ async fn connect(h: &Harness, phone: &Phone, ring: bool, mesh: bool) -> Result<P
     write_frame(
         &mut tls,
         &Message::Hello(Hello {
+            sms_activated: None,
+
             setup: None,
             role: mesh.then_some(DeviceRole::Phone),
             addresses: mesh.then(Vec::new),

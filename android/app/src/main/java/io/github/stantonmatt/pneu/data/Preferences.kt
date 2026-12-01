@@ -20,10 +20,11 @@ data class Peer(val name: String, val pin: String, val deviceId: String, val add
     @com.google.gson.annotations.SerializedName("setupScope") private val setupDecision:SetupScope?=null,
     val addedViaId:String?=null,val addedViaName:String?=null,val established:Boolean=false,val setupSupported:Boolean=false,
     /** Last authenticated HELLO observation for this binding; never local consent. */
-    val remoteSetupScope:SetupScope?=null,val helloObserved:Boolean=false,val setupRefused:Boolean=false,val readyObserved:Boolean=false) {
+    val remoteSetupScope:SetupScope?=null,val helloObserved:Boolean=false,val setupRefused:Boolean=false,val readyObserved:Boolean=false,val smsSupported:Boolean=false) {
     val helloSeen get()=helloObserved || remoteSetupScope!=null || lastConnected>0
     val setupScope get()=setupDecision ?: SetupScope.ASK
     val setupScoped get()=addedViaId!=null || setupScope==SetupScope.ENABLED && setupSupported
+    val sendSms get()=settings.entries.find {it.key.endsWith("/sms")}?.value?.enabled ?: true
     internal val acknowledgedSnapshot get()=acknowledgedSettings.orEmpty()
     val localSettingsEdits get()=localEdits.orEmpty()
     internal val legacySettingsReceipts get()=settingsReceipts.orEmpty()
@@ -51,6 +52,7 @@ data class Prefs(
     val showBatteryLevel:Boolean=true,val allowRinging:Boolean=true,
     val notificationConsent:io.github.stantonmatt.pneu.features.NotificationConsent=io.github.stantonmatt.pneu.features.NotificationConsent(),
     val replacements:ReplacementState=ReplacementState(),
+    val sms:Boolean=false,val smsEpoch:Long=0,val smsActivated:Boolean=false,
 ) {
     fun automaticRevocation(kind:String)=automaticRevocations[when(kind) {"photo"->"photos";"recording"->"recordings";else->"screenshots"}] ?: 0
     // Compatibility projection for the existing single-computer screens/fixtures.
@@ -132,6 +134,7 @@ class Preferences(private val context:Context,internal val store:androidx.datast
             pairingRevision=l(p,"pairingRevision"),lastReceivedSource=s(p,"lastReceivedSource"),resetPeers=PeerRegistry.resets(p),
             legacyQueuePeer=s(p,"legacyQueuePeer"),legacyQueueGeneration=l(p,"legacyQueueGeneration"),
             recentClipboardHashes=s(p,"recentClipboardHashes").split('|').filter {it.isNotEmpty()},recentClipboardSources=ClipboardHistory.read(p),selfName=s(p,"selfName"),chooseDevicesEachTime=b(p,"chooseDevicesEachTime"),
+            sms=b(p,"sms"),smsEpoch=l(p,"smsEpoch"),smsActivated=b(p,"smsActivated"),
             showBatteryLevel=b(p,"showBatteryLevel",true),allowRinging=b(p,"allowRinging",true),
             notificationConsent=readNotificationConsent(p),membership=SetupStorage.read(p),replacements=ReinstallReplacement.read(p),automaticRevocations=listOf("screenshots","photos","recordings").associateWith {l(p,it+"AdmissionEpoch")}.filterValues {it!=0L})
     }
@@ -154,7 +157,7 @@ class Preferences(private val context:Context,internal val store:androidx.datast
         Unit
     }
     private fun advanceEpoch(p:MutablePreferences) {p[longPreferencesKey("mediaEpoch")]=AdmissionPolicy.next(l(p,"mediaEpoch"))}
-    private val policyKeys=setOf("paused","screenshots","photos","recordings","wifi","tailscale","mobile","originals","queue","deliveryReset")
+    private val policyKeys=setOf("paused","sms","screenshots","photos","recordings","wifi","tailscale","mobile","originals","queue","deliveryReset")
     suspend fun toggle(key:String,value:Boolean)=kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
         if(key=="clipboardFromPc") {read().peer?.let {setPairSwitch(it.deviceId,"receiveClipboard",value)};return@withContext}
         suspend fun apply() {
@@ -199,6 +202,8 @@ class Preferences(private val context:Context,internal val store:androidx.datast
                     val prefix=if(key=="recordings")"video" else "image"
                     it[longPreferencesKey(key+"AfterId")]=AdmissionPolicy.watermark(s(it,prefix+"Version"),l(it,key+"AfterId"),requireNotNull(snapshot).version,afterId)
                 }
+                if(key in setOf("paused","sms") && b(it,key)!=value)it[longPreferencesKey("smsEpoch")]=AdmissionPolicy.next(l(it,"smsEpoch"))
+                if(key=="sms" && value)it[booleanPreferencesKey("smsActivated")]=true
                 it[booleanPreferencesKey(key)]=value
             }
         }
@@ -261,7 +266,7 @@ class Preferences(private val context:Context,internal val store:androidx.datast
                 lastLan=prior?.takeIf {it.deviceId==pcId && it.pin==invitation.fingerprint}?.lastLan.orEmpty(),
                 lastConnected=prior?.takeIf {it.deviceId==pcId && it.pin==invitation.fingerprint}?.lastConnected ?: 0,
                 clipboardSend=prior?.clipboardSend ?: true,clipboardReceive=prior?.clipboardReceive ?: true,automaticMedia=prior?.automaticMedia ?: true,
-                settings=prior?.takeIf {it.deviceId==pcId}?.settings.orEmpty(),localEdits=prior?.takeIf {it.deviceId==pcId}?.localSettingsEdits.orEmpty(),settingsSupported=prior?.settingsSupported)
+                settings=prior?.takeIf {it.deviceId==pcId}?.settings.orEmpty(),localEdits=prior?.takeIf {it.deviceId==pcId}?.localSettingsEdits.orEmpty(),settingsSupported=prior?.settingsSupported,smsSupported=prior?.smsSupported ?: false)
             peer=peer.copy(setupDecision=prior?.setupScope ?: if(setupChoice)SetupScope.ENABLED else SetupScope.DISABLED,
                 addedViaId=null,addedViaName=null)
             SetupTransactions.paired(it,setup,peer,prior,setupChoice,setupFence!=null,
@@ -373,7 +378,7 @@ class Preferences(private val context:Context,internal val store:androidx.datast
     internal suspend fun setPairSwitchLocked(peerId:String,feature:String,enabled:Boolean)=edit {p->
         beforeMutation("pairSwitch")
         val peers=PeerRegistry.read(p);val peer=requireNotNull(peers.find {it.deviceId==peerId})
-        val key=PairSettings.keys(s(p,"deviceId"),peerId)[when(feature) {"sendClipboard"->0;"receiveClipboard"->1;"automaticMedia"->2;else->error("Unknown pair switch")}]
+        val key=PairSettings.keys(s(p,"deviceId"),peerId,peer.smsSupported)[when(feature) {"sendClipboard"->0;"receiveClipboard"->1;"automaticMedia"->2;"sms"->3;else->error("Unknown pair switch")}]
         if(peer.settings.getValue(key).enabled!=enabled) {
             val stamp=MeshClock.next(p,s(p,"deviceId"),false)
             PeerRegistry.write(p,peers.map {if(it==peer)it.copy(settings=it.settings+(key to PairField(enabled,stamp.hlc.toString(),stamp.source)),localEdits=it.localSettingsEdits+key) else it})
@@ -443,9 +448,9 @@ class Preferences(private val context:Context,internal val store:androidx.datast
         }
     }
     internal class SettingsConflict:Exception()
-    internal suspend fun hello(binding:DeliveryBinding,name:String,addresses:List<Endpoint>,mesh:Boolean=true,setup:Boolean=false,remoteSetupScope:SetupScope?=null) {edit {p->
+    internal suspend fun hello(binding:DeliveryBinding,name:String,addresses:List<Endpoint>,mesh:Boolean=true,setup:Boolean=false,remoteSetupScope:SetupScope?=null,sms:Boolean=false) {edit {p->
         PeerRegistry.write(p,PeerRegistry.read(p).map {if(it.deviceId==binding.pcId && it.generation==binding.generation && it.pin==binding.pin)
-            it.copy(name=name,helloObserved=true,settingsSupported=mesh,setupSupported=setup,remoteSetupScope=remoteSetupScope.takeIf {setup},
+            it.copy(name=name,smsSupported=mesh && sms,pendingSettings=if(it.smsSupported!=sms)"" else it.pendingSettings,confirmedSettings=if(it.smsSupported!=sms)"" else it.confirmedSettings,acknowledgedSettings=if(it.smsSupported!=sms)"" else it.acknowledgedSnapshot,helloObserved=true,settingsSupported=mesh,setupSupported=setup,remoteSetupScope=remoteSetupScope.takeIf {setup},
                 addresses=if(addresses.isEmpty())it.addresses else (addresses+it.addresses).distinct().take(16)) else it})
     }}
     internal suspend fun introducedRefusal(binding:DeliveryBinding,authenticated:Boolean) {edit {p->

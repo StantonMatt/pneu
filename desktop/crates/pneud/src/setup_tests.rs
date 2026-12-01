@@ -166,6 +166,8 @@ async fn replacement_two_daemons_propagate_existing_members_tombstone() -> Resul
     let old = Id::from_bytes([81; 16]);
     let pin = Hash::new("81".repeat(32))?;
     let hello = Hello {
+        sms_activated: None,
+
         version: 1,
         device_id: old.clone(),
         name: "Pneu simulator".into(),

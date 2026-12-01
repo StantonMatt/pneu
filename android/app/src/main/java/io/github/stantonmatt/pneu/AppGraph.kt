@@ -101,6 +101,7 @@ class AppGraph(val context: Context,val preferences: Preferences=Preferences(con
     val phoneNotifications = PhoneNotifications()
     val connection = Connections(this)
     val waitingCount = combine(work,connection.devices,RecentProjection::waitingCount).stateIn(scope, SharingStarted.Eagerly, 0)
+    val sms = SmsForwarder(this)
     internal val tileInputs=combine(prefs,connection.state,connection.devices) {p,s,devices->
         TilePolicy.inputs(p,s,devices,connection.clipboardAvailable(p))
     }.distinctUntilChanged().shareIn(scope,SharingStarted.Eagerly,replay=1)
@@ -259,6 +260,14 @@ class AppGraph(val context: Context,val preferences: Preferences=Preferences(con
         if(binding==null || !binding.matches(current))null else body()
     }
     internal suspend fun <T> withBindingLifecycle(body:suspend ()->T):T=bindingMutex.withLock {body()}
+    /** Drops the SMS code link when no computer is paired. The lock keeps a pairing that is
+     * finishing now from being read stale. Unpair already holds the lock and calls the inner check. */
+    internal suspend fun recheckSmsLink()=withBindingLifecycle {
+        recheckSmsLinkLocked()
+    }
+    internal suspend fun recheckSmsLinkLocked()=PostCommit.maintainSuspending {
+        io.github.stantonmatt.pneu.features.SmsCompanionLinks.removeIfUnpaired(context,preferences.read())
+    }
     /** Connection admission and deferred effects share the binding lifecycle lock. */
     internal suspend fun <T> withAuthority(authority:CapturedAuthority,body:suspend ()->T):T?=withBinding(authority.binding) {
         if(authority.stillValid(preferences.read(),connection.generation(authority.binding)))body() else null
@@ -431,6 +440,7 @@ class AppGraph(val context: Context,val preferences: Preferences=Preferences(con
         beforeRemoval()
         if(rosterMember!=null && !remoteUnpair)preferences.edit {SetupTransactions.remove(it,rosterMember.key,p.membership.generation)}
         else preferences.forget(peerId=id)
+        recheckSmsLinkLocked()
         peer?.let(::changed)
         connection.attempt.value?.takeIf {it.targetId==id && (peer==null || it.invitation.fingerprint==peer.pin)}?.let {endPairing(it)}
         connection.bindingChanged(peerId=id)
@@ -455,6 +465,7 @@ class AppGraph(val context: Context,val preferences: Preferences=Preferences(con
                 catch(e:CancellationException) {throw e}
                 catch(e:Exception) {android.util.Log.w("PneuInitialize",e.javaClass.simpleName);delay(2000)}
             }
+            recheckSmsLink()
             try {receivedFiles.recover();clipboard.reconcile();reconcileDelivery();recoverOutgoing()}
             catch(e:CancellationException) {throw e}
             catch(e:Exception) {android.util.Log.w("PneuRecovery",e.javaClass.simpleName)}

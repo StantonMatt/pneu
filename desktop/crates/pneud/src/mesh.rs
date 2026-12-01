@@ -240,6 +240,7 @@ impl Core {
             .collect();
         let hello = Hello {
             setup: Some(self.store.setup_hello(None, SetupScope::Enabled)),
+            sms_activated: None,
             version: 1,
             device_id: self.identity.device_id.clone(),
             name: self.config().name,
@@ -257,6 +258,7 @@ impl Core {
                 CAP_BATTERY.into(),
                 CAP_RING.into(),
                 pneu_proto::CAP_NOTIFICATIONS.into(),
+                pneu_proto::CAP_SMS.into(),
             ],
         };
         #[cfg(test)]

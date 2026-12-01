@@ -448,6 +448,7 @@ objects are lowercase snake_case; these names are not carried on the wire.
 | `20` | CLIPBOARD | Clipboard text operation |
 | `21` | PEER_SETTINGS | Synced directional pair switches (`mesh` only) |
 | `22` | MEMBERS | Full setup membership snapshot (`setup` only) |
+| `23` | SMS | Ephemeral Android SMS (`sms_v2` + `mesh` only) |
 | `30` (48) | BATTERY_STATE | Phone battery sample or clear |
 | `31` (49) | RING | Computer start/stop command |
 | `32` (50) | RING_STATE | Phone ringing state |
@@ -475,7 +476,7 @@ unique known fields or filename safety).
         "device_id":{"$ref":"#/$defs/id"},
         "name":{"type":"string","minLength":1},
         "capabilities":{"type":"array","maxItems":16,"uniqueItems":true,"items":{"type":"string","minLength":1}},
-        "paused":{"type":"boolean"},
+        "paused":{"type":"boolean"},"sms_activated":{"type":"boolean"},
         "role":{"enum":["phone","computer"]},
         "addresses":{"type":"array","maxItems":8,"uniqueItems":true,"items":{"type":"string","minLength":1}},
         "setup":{"$ref":"#/$defs/setup_hello"}
@@ -580,11 +581,15 @@ unique known fields or filename safety).
       "properties":{"transfer_id":{"$ref":"#/$defs/id"},"text":{"type":"string"},"created_at":{"$ref":"#/$defs/timestamp"},"origin":{"enum":["clipboard","share"]},"hlc":{"$ref":"#/$defs/hlc"},"source_device":{"$ref":"#/$defs/id"},"sensitive":{"type":"boolean"}},
       "dependentRequired":{"hlc":["source_device"],"source_device":["hlc"]}
     },
+    "sms": {
+      "type":"object","required":["transfer_id","sender","text","received_at"],
+      "properties":{"transfer_id":{"$ref":"#/$defs/id"},"sender":{"type":"string"},"text":{"type":"string"},"received_at":{"$ref":"#/$defs/timestamp"}}
+    },
     "hlc":{"type":"integer","minimum":0,"maximum":18446744073709551615},
     "peer_setting": {
       "type":"object","required":["key","enabled","hlc","writer_device"],
       "properties": {
-        "key":{"type":"string","pattern":"^[0-9a-f]{32}/[0-9a-f]{32}/(clipboard|automatic_media)$"},
+        "key":{"type":"string","pattern":"^[0-9a-f]{32}/[0-9a-f]{32}/(clipboard|automatic_media|sms)$"},
         "enabled":{"type":"boolean"},
         "hlc":{"$ref":"#/$defs/hlc"},
         "writer_device":{"$ref":"#/$defs/id"}
@@ -594,7 +599,7 @@ unique known fields or filename safety).
       "type":"object","required":["transfer_id","settings"],
       "properties": {
         "transfer_id":{"$ref":"#/$defs/id"},
-        "settings":{"type":"array","minItems":1,"maxItems":3,"items":{"$ref":"#/$defs/peer_setting"}}
+        "settings":{"type":"array","minItems":1,"maxItems":4,"items":{"$ref":"#/$defs/peer_setting"}}
       }
     },
     "setup_hello": {
@@ -645,7 +650,12 @@ unique known fields or filename safety).
 
 HELLO name is 1–128 UTF-8 bytes and is the device's display name shown by the
 other side. HELLO `paused` (phone only, default false when omitted) reports
-whether the phone's automatic sending is paused.
+whether the phone's automatic sending is paused. Optional phone-only
+`sms_activated` is a boolean, advertised only as an authenticated UI hint alongside
+`sms_v2`: true once the phone has enabled SMS at least once, retained after disabling
+it. It makes the desktop SMS settings section visible; it grants no delivery
+permission and does not change the pair's SMS register. Missing means false for
+this visibility hint. Old HELLO decoders ignore this optional field.
 `name` remains required; it is already the display hint, so no second optional
 name is added. Optional `role` is `phone` or `computer`; mesh implementations
 MUST send it and require it from a mesh peer. It controls applicable pair settings
@@ -686,7 +696,7 @@ the same except for labelling.
 in its configured folder. The receiver does not keep a copy; the sender retries. Each capability is 1–64 UTF-8 bytes; at most 16
 unique entries. Defined capabilities are `files`, `clipboard_text`,
 `clipboard_image`, `mesh`, `setup`, `file_resume_v1`, `folder_v1`,
-`battery_v1`, `ring_v1`, `notifications_v1`. Advertising `clipboard_image` requires `files`;
+`battery_v1`, `ring_v1`, `notifications_v1`, `sms_v2`. Advertising `clipboard_image` requires `files`;
 `setup` requires `mesh` and the HELLO setup object above. Capabilities
 mean ability/willingness to receive that feature, not permission to bypass local
 settings. Send a feature only if the receiving HELLO advertises it. Both sides
@@ -944,7 +954,16 @@ uses its BEGIN stamp when its deferred action runs, not FILE_END time or file
 mtime. File placement and file ACK remain durable even when its clipboard action
 is stale, disabled or fails. An image without an ordering stamp MUST NOT bypass
 this register by triggering an automatic clipboard write on a mesh link;
-non-clipboard file saving and notifications continue. For an image file that did
+non-clipboard file saving and notifications continue. This missing-stamp rule
+applies to images; ordinary files may be offered as local file references without
+a sender stamp. A Linux received-file group retains its first file's ordering
+key (the BEGIN stamp, or receive-start time for an unclocked regular file).
+On mesh links, the receive-start clock is reserved above both the applied register
+and clocks of previously accepted clipboard operations still in flight, including
+SMS codes.
+Expanding that same group is allowed at the same key only while it remains the
+current clipboard value; it must never overwrite a newer local or remote copy.
+For an image file that did
 not originate as a local clipboard copy, assign its stamp once at operation
 creation using the local HLC formula, advancing `last_seen` but not the local
 applied clipboard register. This includes automatic screenshots/photos. It does
@@ -963,6 +982,26 @@ memory and connected-only for all peers, including legacy peers. A disconnect
 or restart drops unsent clipboard content; a reconnect does not replay it.
 Legacy wire messages strip the stamp and set `created_at` to the operation's HLC.
 Old durable legacy clipboard rows are discarded at migration/startup.
+
+## SMS (`23`, decimal 35)
+
+The `sms_v2` capability identifies this frame assignment. Earlier main-only builds used unversioned `sms` with frame `22`, which is already MEMBERS on installed setup clients. Do not negotiate SMS with an unversioned peer; ordinary clipboard/file features remain available. The directional preference key stays `sms`.
+
+```json
+{"transfer_id":"00112233445566778899aabbccddeeff","sender":"BancoEstado","text":"Tu clave dinámica es 482913.","received_at":1800000000000}
+```
+
+SMS is valid only in READY from an authenticated phone to a computer when both HELLOs advertise `sms_v2` and `mesh`, after the directional settings have synchronized. Both implementations understand it, but computers never originate or relay SMS. Never send SMS to an older peer or use CLIPBOARD/FILE_BEGIN as a fallback. `transfer_id` is an Id, sender is 1–256 UTF-8 bytes, text is 0–16,384 UTF-8 bytes, and `received_at` is the phone arrival time in Unix milliseconds (Timestamp). Strings and timestamps use the existing strict control rules. Unknown fields are ignored; known duplicates, nulls, invalid Unicode and oversized fields are rejected.
+
+When SMS keeps an Android connection alive on mobile data while ordinary mobile
+transfers are disabled, its HELLO omits `files`, `clipboard_text` and
+`clipboard_image`; it still advertises `mesh` and `sms_v2`. It reconnects when that
+route policy changes. Thus peers must not send ordinary content on the SMS-only
+connection, and outgoing non-SMS frames retain the ordinary cost gate.
+
+Android joins multipart PDUs from one SMS_RECEIVED broadcast by sender, in order. It requires the global SMS preference, RECEIVE_SMS grant, unpaused state, current pairing and enabled pair SMS register at admission and again before transmission. SMS uses the available paired connection regardless of mobile-data/queue-offline preferences. It is held only in memory, per original recipient and pairing generation, for at most 120 seconds from arrival. Pause, disabling or losing permission/pairing revokes pending messages. No SMS sender/text/code enters durable queues, transfer receipts, Recent or diagnostics.
+
+ACK acknowledges SMS delivery rather than a durable receipt. Retries keep the same transfer ID and are deduplicated in a bounded in-memory receiver window. Disabled pair settings return unsupported_kind; no content is shown. Messages at least 120 seconds old are silently acknowledged and dropped. A timestamp over 60 seconds ahead is also dropped. Reconnect/restart does not create a durable SMS backlog. Receiver code detection, notification masking, lock checks and secret clipboard ownership are local desktop policies. SMS is never forwarded over a computer mesh or written to the phone clipboard.
 
 ## PEER_SETTINGS (`21`, decimal 33)
 
@@ -983,9 +1022,9 @@ is introduced. Payload example, with A and B replaced by real 32-hex device IDs:
 ]}
 ```
 
-`settings` has 1–3 entries with unique keys. Key grammar is exactly
+`settings` has 1–4 entries with unique keys (at most 3 without negotiated `sms_v2`). Key grammar is exactly
 `<from_device_id>/<to_device_id>/<feature>`: two distinct lowercase 32-hex IDs,
-two literal `/` separators, and feature `clipboard` or `automatic_media`. No
+two literal `/` separators, and feature `clipboard`, `automatic_media` or (only with negotiated `sms_v2`) `sms`. No
 "you/me", names, whitespace, aliases or suffixes. Both IDs MUST be the two
 authenticated members of this pair. Each entry has a required boolean `enabled`,
 Hlc `hlc`, and Id `writer_device` naming either member of that pair. Known nested
@@ -998,7 +1037,10 @@ membership; authenticated pair membership and roles are application checks.
 
 The full state is both clipboard directions, plus exactly one
 `<phone>/<computer>/automatic_media` entry for a phone/computer pair. Computer
-pairs have just the two clipboard entries. `clipboard` gates text and clipboard
+pairs have just the two clipboard entries. A phone/computer pair with `sms_v2`
+negotiated adds exactly one `<phone>/<computer>/sms` entry, default enabled.
+Never send this key or a four-entry snapshot to a peer without `sms_v2`; that
+peer retains the original three-entry snapshot, even after a capability downgrade. `clipboard` gates text and clipboard
 images. `automatic_media` gates that pair's automatic screenshots, photos and
 recordings together. This matches the pair's single Automatic sending / Receive
 automatic photos switch. The phone's existing global per-kind `screenshots`,

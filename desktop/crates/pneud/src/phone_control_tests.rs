@@ -1,5 +1,7 @@
 fn phone_control_hello(device: &Id, ring: bool) -> Hello {
     Hello {
+        sms_activated: None,
+
         version: 1,
         device_id: device.clone(),
         name: "Galaxy S25+".into(),

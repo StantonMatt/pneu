@@ -698,6 +698,8 @@ async fn setup_fresh_local_pair_high_water_and_historical_self_pins() -> Result<
     let removal = f.snapshot(vec![removed.clone()]);
     f.merge(removal.clone()).await?;
     let hello = Hello {
+        sms_activated: None,
+
         version: 1,
         device_id: id(3),
         name: member(3).name,
@@ -1317,6 +1319,8 @@ async fn setup_token_replacement_retires_old_pin_and_dissolves_separate_last_mem
     let f = Fixture::new().await?;
     let previous = f.s.setup_state().generation;
     let mut hello = Hello {
+        sms_activated: None,
+
         version: 1,
         device_id: id(1),
         name: "Replacement".into(),
@@ -1743,6 +1747,8 @@ async fn setup_link_self_only_is_not_dissolved_by_unrelated_token_pairing() -> R
     let m = Migration::new(2).await?;
     let setup = m.found(1, 2).await?;
     let hello = Hello {
+        sms_activated: None,
+
         version: 1,
         device_id: id(2),
         name: "Separate".into(),
@@ -1940,6 +1946,8 @@ async fn setup_retained_phone_pin_cannot_be_exported_under_token_computer_id() -
     f.merge(f.snapshot(vec![phone.clone()])).await?;
     f.s.unpair_then(id(3), |_| {}).await?;
     let hello = Hello {
+        sms_activated: None,
+
         version: 1,
         device_id: id(4),
         name: "Computer".into(),
@@ -2659,6 +2667,8 @@ impl ReadmitVectors {
             .await?;
         m.status = MemberStatus::Member;
         let hello = Hello {
+            sms_activated: None,
+
             version: 1,
             device_id: m.device_id.clone(),
             name: m.name,
@@ -3638,6 +3648,8 @@ async fn setup_readmission_is_per_key_and_keeps_introduced_protection_after_lega
     f.s.setup_withdraw(f.f.clone(), |_| {}).await?;
     assert!(f.pin(3).await?.is_some());
     let hello = Hello {
+        sms_activated: None,
+
         version: 1,
         device_id: id(1),
         name: "Introducer".into(),
@@ -3753,6 +3765,8 @@ async fn setup_new_pin_direct_pair_resolves_diagnostic_and_accepts_metadata() ->
     f.merge(f.snapshot(vec![replacement.clone()])).await?;
     assert!(f.pin(3).await?.is_none());
     let hello = Hello {
+        sms_activated: None,
+
         version: 1,
         device_id: id(3),
         name: "Direct".into(),

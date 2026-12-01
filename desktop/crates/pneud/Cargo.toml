@@ -40,6 +40,7 @@ qrcode = { version = "0.14", default-features = false }
 url = "2"
 unicode-normalization = "0.1"
 caseless = "0.2"
+unicode-segmentation = "1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 
 resvg = "0.47"
@@ -54,8 +55,10 @@ libc = "0.2"
 cpp = "=0.5.11"
 qttypes = { version = "=0.2.12", default-features = false }
 i-slint-backend-qt = { version = "=1.15.1", features = ["enable"] }
+dirs = "6"
 zbus = { version = "5", default-features = false, features = ["tokio"] }
 wl-clipboard-rs = "=0.9.4"
+tempfile = "3"
 ksni = "0.3"
 slint = { version = "=1.15.1", default-features = false, features = ["std", "backend-qt", "backend-winit", "unstable-winit-030", "renderer-software", "compat-1-2"] }
 

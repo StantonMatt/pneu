@@ -106,6 +106,7 @@ device and recipient surfaces live in
 Setup and the later Permissions and battery screen cover:
 
 - Notifications.
+- SMS access when SMS messages is enabled, plus an Android 17+ app-level SMS codes row (Link or a check) when a computer is paired. Missing code access adds a Home banner and health issue, without a system alert.
 - Photos and videos, with full access for automatic capture. The disclosure
   explains background sending to paired computers.
 - Local network access when the permission applies.
@@ -147,14 +148,14 @@ and [DeviceScreens.kt](../../android/app/src/main/java/io/github/stantonmatt/pne
 
 | Group | Controls and new-install defaults |
 | --- | --- |
-| Send automatically | Screenshots on; Camera photos and Screen recordings off |
+| Send automatically | Screenshots on; Camera photos, Screen recordings and SMS messages off |
 | Sharing | Show in share sheet on; Choose devices each time off |
 | Clipboard | Send button in notification on |
 | Connection | Direct on home Wi-Fi, Tailscale when away and Use mobile data on; Send originals on mobile data and Queue for offline devices off |
 | This phone | Name, Quick Settings tiles on, Permissions and battery, Privacy policy and version |
 
 At least one of Wi-Fi and Tailscale stays enabled. Media toggles recheck required
-access. Per-computer Send clipboard, Receive clipboard and Automatic sending
+access. On Android 17+, the SMS disclosure adds Android's one-time computer link after a new SMS grant. An unlinked SMS row says Can't get codes (SMS access is off takes priority); turning SMS off keeps the link, and unpairing the last computer removes it. The system classic Bluetooth list requires the computer to be visible in Bluetooth settings. Per-computer Send clipboard, Receive clipboard and Automatic sending
 switches live on the device page, with pending changes labeled until reconnect.
 Unpair confirmation concerns that computer and its waiting deliveries.
 
@@ -336,3 +337,9 @@ records the physical-device boundary; the [Windows guide](../windows.md#known-ga
 records pending Store and physical-hardware work. Automated tests and VM checks
 do not establish every OEM background, network transition, permission or display
 configuration.
+
+### Optional Android SMS
+
+Settings → Send automatically adds SMS messages, off by default. A prominent disclosure precedes every RECEIVE_SMS request; a revoked grant keeps the preference on and adds a Permissions row, health banner and alert. Pause drops new SMS. Each supported phone/computer pair has a mirrored Send SMS / Receive SMS register, on by default; unsupported computers show the update state. SMS never enters Recent or the durable transfer queue. Each offline recipient has a two-minute in-memory window.
+
+Desktop Settings adds SMS → Copy codes to clipboard, on by default and visible only for supported paired phones. SMS notifications are independent of Received files → Show notifications. A single unambiguous code near a code keyword is copied with platform secret/history exclusion markers and masked in the notification. Amounts, dates, phone numbers, card/account fragments and postal codes are excluded; ambiguous messages stay ordinary SMS. The shared Rust detector and its examples apply to all desktop platforms. Copy actions use ephemeral daemon-scoped IDs; links have no action. Codes clear after 60 seconds only if ownership/sequence still matches (best-effort on macOS, where the change-count re-check and clear are separate AppKit operations), lose to newer clipboard content, skip locked sessions and never enter Pneu's clipboard sharing.

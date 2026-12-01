@@ -379,6 +379,7 @@ async fn mesh_connect(core: &Core, phone: &Phone) -> Result<MeshTls> {
         &mut tls,
         &Message::Hello(Hello {
             setup: None,
+            sms_activated: None,
             version: 1,
             device_id: phone.identity.device_id.clone(),
             name: "Headless mesh sender".into(),

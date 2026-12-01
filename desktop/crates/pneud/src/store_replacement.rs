@@ -190,6 +190,7 @@ mod tests {
             id(n),
             pin(n),
             Some(Hello {
+                sms_activated: None,
                 version: 1,
                 device_id: id(n),
                 name: name.into(),

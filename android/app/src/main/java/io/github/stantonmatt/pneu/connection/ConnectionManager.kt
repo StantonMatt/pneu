@@ -88,6 +88,7 @@ class ConnectionManager(private val app:AppGraph,private val peerPin:String?=nul
     }
     @Volatile private var membersFence:Triple<DeliveryBinding,Long,String>?=null
     @Volatile private var membersReceipt:Pair<String,CompletableDeferred<Frame.Control>>?=null
+    @Volatile private var smsReceipt:Pair<String,CompletableDeferred<Frame.Control>>?=null
     @Volatile private var settingsReady=false
     private val settingsEvents=Channel<Unit>(Channel.CONFLATED)
     @Volatile private var settingsReceipt:Pair<String,CompletableDeferred<Frame.Control>>?=null
@@ -108,6 +109,12 @@ class ConnectionManager(private val app:AppGraph,private val peerPin:String?=nul
     @Volatile private var textReceipt: Pair<String,CompletableDeferred<Frame.Control>>?=null
     @Volatile private var textEmission:QueuedEmission?=null
     @Volatile private var capabilities:Set<String> = emptySet()
+    // What this session's own HELLO advertised. Bilateral features such as
+    // resume/READY/CANCEL need both lists, not only the computer's.
+    @Volatile private var ownCapabilities:Set<String> = emptySet()
+    // A mobile session kept open only for SMS while mobile data is off.
+    @Volatile private var smsOnlyRoute=false
+    private fun resumeNegotiated()=CAP_FILE_RESUME in ownCapabilities && CAP_FILE_RESUME in capabilities
     private val dialEpoch=java.util.concurrent.atomic.AtomicLong()
     private val setupRefreshRedial=java.util.concurrent.atomic.AtomicBoolean()
     @Volatile private var activeEndpoint:Endpoint?=null
@@ -259,7 +266,7 @@ class ConnectionManager(private val app:AppGraph,private val peerPin:String?=nul
                         clipboardCleanup=endingBinding?.let {it to ("mesh" !in capabilities)}
                         authenticatedBinding=null
                         settingsReady=false;settingsReceipt=null;membersReceipt=null;membersFence=null
-                        activeReceipt = null; textReceipt=null;textEmission=null;capabilities=emptySet(); receiptReady=false;fileEmission=null
+                        activeReceipt = null; textReceipt=null;textEmission=null;capabilities=emptySet();ownCapabilities=emptySet();smsOnlyRoute=false; receiptReady=false;fileEmission=null
                         // Reconcile even if a subsequent pairing-loss persistence step fails.
                         // Runtime authority and disconnected UI are mandatory:
                         // publish before any fallible durable maintenance.
@@ -359,10 +366,11 @@ class ConnectionManager(private val app:AppGraph,private val peerPin:String?=nul
     private fun networkAllowed(p: Prefs, network:RoutePolicy.Active=RoutePolicy.active(cm)): Boolean {
         if(!localNetworkGranted()) {state.update {it.copy(status="Local network access is off")};return false}
         if (!network.available) { state.update { it.copy(status="No network") }; return false }
-        if (network.mobile && !p.mobile) { state.update { it.copy(status="Waiting for Wi-Fi") }; return false }
+        if (network.mobile && !p.mobile && !p.sms) { state.update { it.copy(status="Waiting for Wi-Fi") }; return false }
         return true
     }
-    private fun endpointAllowed(p: Prefs,endpoint: Endpoint,network:RoutePolicy.Active=RoutePolicy.active(cm))=networkAllowed(p,network) && !p.deliveryReset && DeliveryPolicy.transport(endpoint.tailscale,p.wifi,p.tailscale,network.connectivity,p.mobile)
+    private fun endpointAllowed(p: Prefs,endpoint: Endpoint,network:RoutePolicy.Active=RoutePolicy.active(cm))=networkAllowed(p,network) && !p.deliveryReset && DeliveryPolicy.transport(endpoint.tailscale,p.wifi,p.tailscale,network.connectivity,p.mobile || p.sms)
+    private fun contentEndpointAllowed(p:Prefs,endpoint:Endpoint,network:RoutePolicy.Active=RoutePolicy.active(cm))=endpointAllowed(p,endpoint,network) && (!network.mobile || p.mobile)
     private suspend fun <T> phase(ssl:SSLSocket,timeout:Long,body:suspend ()->T):T=coroutineScope {
         val deadline=launch(Dispatchers.Default) {delay(timeout);closeSocket(ssl)}
         try {body()} finally {deadline.cancel();state.update {it.copy(incoming=null)}}
@@ -373,8 +381,11 @@ class ConnectionManager(private val app:AppGraph,private val peerPin:String?=nul
         val name=p.selfName.ifEmpty {Settings.Global.getString(context.contentResolver,Settings.Global.DEVICE_NAME) ?: android.os.Build.MODEL}
         val localScope=attempt?.prior?.setupScope ?: attempt?.let {if(it.setupEnabled)SetupScope.ENABLED else SetupScope.DISABLED} ?: p.peer?.setupScope ?: SetupScope.ASK
         val localSetup=p.membership.hello(localScope)
+        val helloMobile=RoutePolicy.active(cm).mobile
+        val ownAdvertised=SmsReceiveCapabilities.forRoute(helloMobile,p.mobile,p.allowRinging)
+        ownCapabilities=ownAdvertised.toSet();smsOnlyRoute=SmsReceiveCapabilities.smsOnly(helloMobile,p.mobile)
         val hello=phase(ssl,10000) {
-        send(Frame.Control(Type.HELLO, json("version" to 1, "device_id" to p.deviceId, "name" to utf8Prefix(name,128).ifEmpty {"Pneu"}, "capabilities" to phoneComputerCapabilities(p.allowRinging),"role" to "phone", "paused" to p.paused).apply {add("setup",localSetup.json())}))
+        send(Frame.Control(Type.HELLO, json("version" to 1, "device_id" to p.deviceId, "name" to utf8Prefix(name,128).ifEmpty {"Pneu"}, "capabilities" to ownAdvertised,"role" to "phone", "sms_activated" to p.smsActivated, "paused" to p.paused).apply {add("setup",localSetup.json())}))
         readControl(ssl)
         }
         if (hello.type == Type.ERROR) throw RemoteError(hello.body["code"].asString)
@@ -458,7 +469,7 @@ class ConnectionManager(private val app:AppGraph,private val peerPin:String?=nul
         require(sessionBinding.pcId==pcId && sessionBinding.pin==(attempt?.invitation?.fingerprint ?: p.peer?.pin))
         val boundPeer=Peer(attempt?.invitation?.name ?: p.peer!!.name,sessionBinding.pin,pcId,emptyList(),generation=sessionBinding.generation)
         capabilities=hello.body["capabilities"].asJsonArray.map {it.asString}.toSet()
-        app.preferences.hello(sessionBinding,hello.body["name"].asString,if(mesh)hello.body["addresses"]?.asJsonArray?.map {Endpoint.parse(it.asString)}.orEmpty() else emptyList(),mesh,remoteSetup!=null,remoteSetup?.scope)
+        app.preferences.hello(sessionBinding,hello.body["name"].asString,if(mesh)hello.body["addresses"]?.asJsonArray?.map {Endpoint.parse(it.asString)}.orEmpty() else emptyList(),mesh,remoteSetup!=null,remoteSetup?.scope,CAP_SMS in capabilities)
         if(readPrefs().membership.generation!=p.membership.generation)throw RemoteError("closing")
         val setupResult=app.evaluateSetupHello(sessionBinding,p.membership.generation,localSetup,remoteSetup,app.setupIdentity(p,name),p.membership.pendingLink?.id) {
             epoch==dialEpoch.get() && authenticatedBinding==sessionBinding
@@ -497,7 +508,8 @@ class ConnectionManager(private val app:AppGraph,private val peerPin:String?=nul
         state.value = LinkState("Connected", network.label(endpoint.tailscale), if (attempt != null) "Paired with ${attempt.invitation.name}" else "",cellular=network.mobile,pairingPin=if(attempt!=null)attempt.invitation.fingerprint else "",pairingGeneration=sessionBinding.generation,capabilities=capabilities)
         val phoneAuthority=requireNotNull(freezeSession(sessionBinding))
         val ringNegotiated=mesh && CAP_RING in capabilities && p.allowRinging
-        val batterySender=if(mesh && CAP_BATTERY in capabilities)launch {
+        // An SMS-only session must not carry phone state over mobile data.
+        val batterySender=if(mesh && CAP_BATTERY in capabilities && !smsOnlyRoute)launch {
             publishBattery(combine(phoneBattery(context),app.prefs.filter {it.loaded}) {sample,prefs->
                 if(prefs.showBatteryLevel && !prefs.paused)sample else BatteryState()
             }.distinctUntilChanged(),SystemClock::elapsedRealtime) {sample->
@@ -539,7 +551,7 @@ class ConnectionManager(private val app:AppGraph,private val peerPin:String?=nul
                 }
             }
         }
-        val notificationSender=if(mesh && CAP_NOTIFICATIONS in capabilities && hello.body["role"]?.asString=="computer")launch {
+        val notificationSender=if(mesh && CAP_NOTIFICATIONS in capabilities && hello.body["role"]?.asString=="computer" && !smsOnlyRoute)launch {
             val session=NotificationMirrorSession(notificationPostPosition)
             val owner=admissionSession
             try {while(isActive && ready && admissionSession==owner) {
@@ -707,7 +719,8 @@ class ConnectionManager(private val app:AppGraph,private val peerPin:String?=nul
                 if(!settingsReady) {waitMillis=1000;continue}
                 if(text && prefs.peer?.clipboardSend!=true)app.queueMutex.withLock {app.queue.supersedeBoundText(sessionBinding.pcId,sessionBinding.generation)}
                 val network=RoutePolicy.active(cm)
-                if(!endpointAllowed(prefs,endpoint,network))throw TransportFailure(java.io.IOException("Policy changed"))
+                if(network.mobile && !prefs.mobile) {waitMillis=1000;continue}
+                if(!contentEndpointAllowed(prefs,endpoint,network))throw TransportFailure(java.io.IOException("Policy changed"))
                 // This lane has no active transfer here. A failed completion AND
                 // failed fallback write can leave sending durable after the receipt.
                 app.recoverDeliveryLane(text,sessionBinding)
@@ -758,7 +771,8 @@ class ConnectionManager(private val app:AppGraph,private val peerPin:String?=nul
         }
         // Flush durable mid-frame/offline cancels before any new file BEGIN.
         suspend fun flushCancels() {
-            if(CAP_FILE_RESUME !in capabilities)return
+            // Unnegotiated CANCEL drops the link; keep rows for a capable session.
+            if(!resumeNegotiated())return
             for(intent in app.queue.pendingCancels(sessionBinding.pcId)) {
                 if(intent.generation==sessionBinding.generation && intent.pin==sessionBinding.pin)
                     send(Frame.Control(Type.CANCEL,json("transfer_id" to intent.transferId)))
@@ -766,6 +780,30 @@ class ConnectionManager(private val app:AppGraph,private val peerPin:String?=nul
             }
         }
         flushCancels()
+        val smsSender=launch {
+            val work=Channel<Unit>(Channel.CONFLATED)
+            val events=launch {combine(app.prefs,app.sms.changed) {_,_->Unit}.collect {work.trySend(Unit)}}
+            try {while(isActive) {
+                val entry=app.sms.queue.next(sessionBinding)
+                if(entry==null || CAP_SMS !in capabilities) {work.receive();continue}
+                if(!settingsReady) {withTimeoutOrNull(1000) {work.receive()};continue}
+                val receipt=CompletableDeferred<Frame.Control>()
+                smsReceipt=entry.id to receipt
+                try {
+                    val sent=send(Frame.Control(Type.SMS,json("transfer_id" to entry.id,"sender" to entry.sender,"text" to entry.text,"received_at" to entry.receivedAt)))
+                    if(sent) {
+                        val response=withTimeoutOrNull((entry.expires-SystemClock.elapsedRealtime()).coerceAtLeast(1)) {receipt.await()}
+                        if(response!=null)app.sms.queue.delivered(entry.id,sessionBinding)
+                        else {closeSocket(ssl);throw RemoteError("timeout")}
+                    } else {
+                        // A reconnect/settings handshake is not a delivery. Keep
+                        // authorized recipients until their original RAM deadline.
+                        app.sms.queue.prune(app.preferences.read(),context.granted(android.Manifest.permission.RECEIVE_SMS))
+                        delay(250)
+                    }
+                } finally {smsReceipt=null}
+            }} finally {events.cancel();work.close()}
+        }
         val sender=launchSender(false)
         val textSender=launchSender(true)
         val receiveSession=admissionSession
@@ -908,7 +946,7 @@ class ConnectionManager(private val app:AppGraph,private val peerPin:String?=nul
                             continue
                         }
                         val receipt = activeReceipt
-                        val target=if(receiptReady && receipt?.first==id)receipt else textReceipt?.takeIf {it.first==id} ?: settingsReceipt?.takeIf {it.first==id} ?: membersReceipt?.takeIf {it.first==id}
+                        val target=if(receiptReady && receipt?.first==id)receipt else textReceipt?.takeIf {it.first==id} ?: settingsReceipt?.takeIf {it.first==id} ?: membersReceipt?.takeIf {it.first==id} ?: smsReceipt?.takeIf {it.first==id}
                         if(target!=null && target===membersReceipt) {
                             val fence=membersFence ?: throw RemoteError("closing")
                             val current=readPrefs()
@@ -945,7 +983,7 @@ class ConnectionManager(private val app:AppGraph,private val peerPin:String?=nul
                     else -> { send(Frame.Control(Type.ERROR, json("code" to "unexpected_message"))); throw RemoteError("unexpected_message") }
                 }
             }
-        } finally { batterySender?.cancel();ringSender?.cancel();ringPolicy.cancel();closeSocket(ssl); notificationSender?.cancel(); monitor.cancel(); sender.cancel(); textSender.cancel(); writeWatchdog.cancel();settingsSender?.cancel();membersSender?.cancel();receiveWatchdog.cancel();receiveWake.close();fileLane.close();fileWorker.cancel()
+        } finally { batterySender?.cancel();ringSender?.cancel();ringPolicy.cancel();closeSocket(ssl); notificationSender?.cancel(); monitor.cancel();smsSender.cancel();smsReceipt=null; sender.cancel(); textSender.cancel(); writeWatchdog.cancel();settingsSender?.cancel();membersSender?.cancel();receiveWatchdog.cancel();receiveWake.close();fileLane.close();fileWorker.cancel()
             withContext(NonCancellable) {
                 state.update {it.copy(incoming=null)}
                 runCatching {fileWorker.join()};cancelledFiles.clear()
@@ -989,7 +1027,7 @@ class ConnectionManager(private val app:AppGraph,private val peerPin:String?=nul
                 }
             }
             if(!folder && digest.digest().hex()!=row.hash) {localMismatch(row,"hash_mismatch",retries);return true}
-            val resume=CAP_FILE_RESUME in capabilities && "files" in capabilities && !row.sensitive
+            val resume=resumeNegotiated() && "files" in capabilities && !row.sensitive
             val phase=FileSendPhase(row.transferId,row.size,resume);filePhase=phase
             row.resumable=resume
             val receipt=phase.receipt;activeReceipt=row.transferId to receipt
@@ -1111,7 +1149,7 @@ class ConnectionManager(private val app:AppGraph,private val peerPin:String?=nul
             val current=readPrefs();val currentPeer=current.peer
             val generation=current.policyEpoch to app.preferences.notificationGeneration
             val authorized=currentPeer!=null && current.notificationConsent.allows(current,currentPeer,context.notificationAccess() && app.phoneNotifications.connected,true)
-            if(fence!=null && fence!=generation || !ready || admissionSession!=owner ||
+            if(fence!=null && fence!=generation || !ready || smsOnlyRoute || admissionSession!=owner ||
                 !session.current(event,app.phoneNotifications.snapshot(),current.notificationConsent,authorized))false
             else {fence=generation;true}
         }} ?: false
@@ -1129,7 +1167,7 @@ class ConnectionManager(private val app:AppGraph,private val peerPin:String?=nul
                 if(activeEndpoint?.let {endpointAllowed(current,it)}!=true)return@withBinding null
                 when(frame.type) {
                     Type.BATTERY_STATE -> {
-                        if(CAP_BATTERY !in capabilities)return@withBinding null
+                        if(CAP_BATTERY !in capabilities || smsOnlyRoute)return@withBinding null
                         if(!current.showBatteryLevel || current.paused)Frame.Control(Type.BATTERY_STATE,json()) else frame
                     }
                     Type.RING_STATE -> {
@@ -1165,7 +1203,18 @@ class ConnectionManager(private val app:AppGraph,private val peerPin:String?=nul
         if(unpairing)throw TransportFailure(java.io.IOException("Unpairing"))
         if(frame is Frame.Chunk || (frame is Frame.Control && frame.type in setOf(Type.FILE_BEGIN,Type.CLIPBOARD))) {
             val current=SendFailures.local("local_storage") {readPrefs()}
-            if(activeEndpoint?.let {endpointAllowed(current,it)}!=true || (pairingAttempt()?.invitation?.fingerprint ?: current.peer?.pin)!=activePin) {closeSocket(s);throw TransportFailure(java.io.IOException("Policy changed"))}
+            if(activeEndpoint?.let {contentEndpointAllowed(current,it)}!=true || (pairingAttempt()?.invitation?.fingerprint ?: current.peer?.pin)!=activePin) {closeSocket(s);throw TransportFailure(java.io.IOException("Policy changed"))}
+        }
+        if(frame is Frame.Control && frame.type==Type.SMS) {
+            val binding=authenticatedBinding ?: return@write false
+            val accepted=app.withBinding(binding) {app.preferences.policy.locked {
+                val current=app.preferences.read()
+                app.sms.queue.prune(current,context.granted(android.Manifest.permission.RECEIVE_SMS))
+                val entry=app.sms.queue.next(binding)
+                ready && settingsReady && CAP_SMS in capabilities && entry?.id==frame.body["transfer_id"].asString &&
+                    SmsQueue.allowed(current,context.granted(android.Manifest.permission.RECEIVE_SMS),binding)
+            }} == true
+            if(!accepted)return@write false
         }
         if(emission!=null) {
             if(!settingsReady)return@write false
@@ -1177,7 +1226,7 @@ class ConnectionManager(private val app:AppGraph,private val peerPin:String?=nul
                 eligible={p,current,newer->
                     val network=RoutePolicy.active(cm)
                     EmissionPolicy.eligible(emission.row,current,p,emission.binding,
-                        activeEndpoint?.let {endpointAllowed(p,it,network)}==true,network.mobile,capabilities,newer)},
+                        activeEndpoint?.let {contentEndpointAllowed(p,it,network)}==true,network.mobile,capabilities,newer)},
                 begin={p->emission.begin(requireNotNull(p.devices.find {it.deviceId==emission.binding.pcId}),capabilities)})}
             if(!accepted)return@write false
             if(frame is Frame.Control && frame.type==Type.FILE_BEGIN) {
@@ -1225,13 +1274,13 @@ class ConnectionManager(private val app:AppGraph,private val peerPin:String?=nul
     }
 
     private suspend fun lost(expected:Peer?,phoneId:String,outcome:ConnectionOutcome?) {if(app.loseBinding(expected,phoneId,outcome))state.value=LinkState("Pairing lost")}
-    fun bindingChanged(lost: Boolean=false) { lastIssue=null;admissionSession=null;ready=false;capabilities=emptySet();rejections.clear();state.value=LinkState(if(lost)"Pairing lost" else "PC unreachable") }
+    fun bindingChanged(lost: Boolean=false) { lastIssue=null;admissionSession=null;ready=false;capabilities=emptySet();ownCapabilities=emptySet();smsOnlyRoute=false;rejections.clear();state.value=LinkState(if(lost)"Pairing lost" else "PC unreachable") }
     fun retry() { admissionSession=null;dialEpoch.incrementAndGet();closeSocket(); wake.trySend(Unit) }
     internal fun refreshSetup() {setupRefreshRedial.set(true);retry()}
     fun cancelTransfer(mediaId: String) {
         val binding=authenticatedBinding
         val session=admissionSession
-        val flush=if(binding!=null && session!=null && ready && CAP_FILE_RESUME in capabilities) {
+        val flush=if(binding!=null && session!=null && ready && resumeNegotiated()) {
             app.scope.launch(start=CoroutineStart.LAZY) {
                 try {
                     for(intent in app.queue.pendingCancels(binding.pcId)) {
@@ -1251,7 +1300,7 @@ class ConnectionManager(private val app:AppGraph,private val peerPin:String?=nul
         val emission=fileEmission?.takeIf {it.row.mediaId==mediaId}
         if(emission!=null && emission.cancel()) {
             val phase=filePhase
-            if(phase!=null && CAP_FILE_RESUME in capabilities) {
+            if(phase!=null && resumeNegotiated()) {
                 phase.cancel();cancelledFiles[phase.id]=phase
                 // A torn frame cannot carry a following control message. The
                 // durable intent is flushed by the next capable session.

@@ -6,6 +6,7 @@ import com.google.gson.annotations.SerializedName
 const val CAP_FILE_RESUME = "file_resume_v1"
 const val CAP_FOLDER = "folder_v1"
 const val CAP_BATTERY = "battery_v1"
+const val CAP_SMS = "sms_v2"
 const val CAP_RING = "ring_v1"
 const val CAP_NOTIFICATIONS = "notifications_v1"
 const val FOLDER_MIME = "application/vnd.pneu.folder"

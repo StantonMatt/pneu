@@ -21,6 +21,7 @@ struct Target {
     actions: Vec<String>,
     device: Option<pneu_proto::Id>,
     setup_requests: Vec<crate::ui::window_setup::Decision>,
+    sms: Option<crate::sms::Target>,
 }
 struct NotificationRecord {
     target: Target,
@@ -138,6 +139,7 @@ impl DesktopActions {
                 actions: Vec::new(),
                 device: None,
                 setup_requests: Vec::new(),
+                sms: None,
             },
             replaces,
         )
@@ -158,6 +160,7 @@ impl DesktopActions {
             replaces
         };
         anyhow::ensure!(id != 0, "notification identifier exhausted");
+        target.sms = notice.sms_target.clone();
         target.actions = notice.actions.iter().map(|(id, _)| (*id).into()).collect();
         target.device = notice.device.clone();
         target.setup_requests = notice.setup_requests.clone();
@@ -323,6 +326,11 @@ impl DesktopActions {
                 )?
                 .await?
             }
+            "sms-code" | "sms-text" => {
+                if let Some(target) = target.sms {
+                    core.copy_sms(target, action == "sms-code").await;
+                }
+            }
             "link" => {
                 if let Some(url) = target.url {
                     bridge::begin(Request::OpenUrl(url), None)?.await?;
@@ -389,6 +397,28 @@ impl PcActions for DesktopActions {
         .await
     }
 
+    async fn screen_locked(&self) -> bool {
+        let query = tokio::process::Command::new("/usr/sbin/ioreg")
+            .args(["-n", "Root", "-d1"])
+            .kill_on_drop(true)
+            .output();
+        tokio::time::timeout(std::time::Duration::from_secs(1), query)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .is_some_and(|output| {
+                String::from_utf8_lossy(&output.stdout)
+                    .replace(' ', "")
+                    .contains("\"CGSSessionScreenIsLocked\"=Yes")
+            })
+    }
+    async fn notify_sms(
+        &self,
+        notice: crate::ui::notifications::Notice,
+        replaces: u32,
+    ) -> Result<u32> {
+        self.notice(notice, Vec::new(), None, replaces, None).await
+    }
     async fn ui_test_notification(&self, transient: bool) -> Result<u32> {
         if transient {
             let mut notice = Notice::text("https://example.com/Pneu-test");
@@ -442,7 +472,7 @@ impl PcActions for DesktopActions {
             native.guard_count(count);
             Ok(PreparedClipboard {
                 hashes: native.hashes(),
-                marker_confirmation: true,
+                marker_confirmation: !matches!(input, ClipboardInput::SecretText(_)),
                 input,
                 native: Some(native),
                 #[cfg(test)]
@@ -688,6 +718,7 @@ impl PcActions for DesktopActions {
                     actions: Vec::new(),
                     device: None,
                     setup_requests: Vec::new(),
+                    sms: None,
                 },
                 0,
             )
@@ -823,6 +854,7 @@ impl PcActions for DesktopActions {
                     actions: Vec::new(),
                     device: None,
                     setup_requests: Vec::new(),
+                    sms: None,
                 },
                 replaces,
             )

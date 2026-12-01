@@ -1469,6 +1469,37 @@
           "offset": 0
         }
       }
+    },
+    {
+      "name": "sms_bank_code",
+      "frame_hex": "0000008d237b227472616e736665725f6964223a223131323233333434353536363737383839393030616162626363646465656666222c2273656e646572223a2242616e636f45737461646f222c2274657874223a22547520636c6176652064696ec3a16d696361206573203438323931332e222c2272656365697665645f6174223a313730303030303030303030307d",
+      "decoded": {
+        "type": "sms",
+        "payload": {
+          "transfer_id": "11223344556677889900aabbccddeeff",
+          "sender": "BancoEstado",
+          "text": "Tu clave dinámica es 482913.",
+          "received_at": 1700000000000
+        }
+      }
+    },
+    {
+      "name": "hello_sms_activated",
+      "frame_hex": "00000095017b2276657273696f6e223a312c226465766963655f6964223a223030313132323333343435353636373738383939616162626363646465656666222c226e616d65223a22534d532070686f6e65222c226361706162696c6974696573223a5b226d657368222c22736d735f7632225d2c22726f6c65223a2270686f6e65222c22736d735f616374697661746564223a747275657d",
+      "decoded": {
+        "type": "hello",
+        "payload": {
+          "version": 1,
+          "device_id": "00112233445566778899aabbccddeeff",
+          "name": "SMS phone",
+          "capabilities": [
+            "mesh",
+            "sms_v2"
+          ],
+          "role": "phone",
+          "sms_activated": true
+        }
+      }
     }
   ],
   "transfers": [
@@ -1570,7 +1601,6 @@
       "prefix_hex": "",
       "deduplicated": false
     }
-
   ],
   "pairing_uris": [
     {
@@ -2499,7 +2529,6 @@
       "name": "folder_forbidden_source_media_id",
       "frame_hex": "0000012f107b227472616e736665725f6964223a2232323333343435353636373738383939616162626363646465656666303031313232222c2266696c655f6e616d65223a2254726970222c226d696d65223a226170706c69636174696f6e2f766e642e706e65752e666f6c646572222c2273697a65223a3136382c22736861323536223a2230366237376132376233343165643434383662616162386432313236653938613962613366383138616136316337313766646662326232336465386134346530222c226b696e64223a2266696c65222c22637265617465645f6174223a313830303030303030303030302c22726573756d65223a747275652c22666f6c646572223a7b226d616e69666573745f6c656e223a3136357d2c22736f757263655f6d656469615f6964223a2278227d"
     }
-
   ],
   "invalid_pairing_uris": [
     {
@@ -2879,10 +2908,10 @@
     }
   ],
   "invalid_ready_offsets": [
-  {
-    "begin": "resume_begin",
-    "payload": "{\"transfer_id\":\"00112233445566778899aabbccddeeff\",\"offset\":4}"
-  }
-],
+    {
+      "begin": "resume_begin",
+      "payload": "{\"transfer_id\":\"00112233445566778899aabbccddeeff\",\"offset\":4}"
+    }
+  ],
   "extension_notes": "Exact spec examples with 34 hex digit IDs are retained as invalid frames; positive companions truncate those IDs to 32 digits, preserving the Id contract."
 }

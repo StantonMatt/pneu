@@ -8,6 +8,7 @@ import androidx.datastore.preferences.core.*
 import io.github.stantonmatt.pneu.AppGraph
 import io.github.stantonmatt.pneu.data.*
 import io.github.stantonmatt.pneu.data.Preferences
+import io.github.stantonmatt.pneu.features.SmsReceiveCapabilities
 import io.github.stantonmatt.pneu.protocol.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -179,5 +180,31 @@ class PhoneComputerEmissionTest {
     }
     @Test fun replacedSessionBeforeFirstByteRejectsPhoneState()=runBlocking(Dispatchers.IO) {
         beforeFirstByte({_,connection->connection.bindingChanged()}) {null}
+    }
+    @Test fun smsOnlySessionSendsNoBatteryButKeepsRing()=runBlocking(Dispatchers.IO) {
+        fixture {_,connection,binding,wire->
+            connection.field("smsOnlyRoute",true)
+            assertFalse(connection.sendPhone(Frame.Control(Type.BATTERY_STATE,json("level" to 42,"charging" to false)),binding))
+            assertEquals(0,wire.bytes.size())
+            assertTrue(connection.sendPhone(Frame.Control(Type.RING_STATE,json("ringing" to false)),binding))
+            assertEquals(Type.RING_STATE,(Protocol.read(wire.bytes.toByteArray().inputStream()) as Frame.Control).type)
+        }
+    }
+    @Test fun cancelWaitsForResumeNegotiatedByBothSides()=runBlocking(Dispatchers.IO) {
+        fixture {app,connection,binding,wire->
+            app.queue.insertPendingCancel(PendingCancel().apply {
+                peerId=binding.pcId;transferId="partial";pin=binding.pin;generation=binding.generation
+            })
+            fun flush()=ConnectionManager::class.java.getDeclaredField("cancelFlush").apply {isAccessible=true}.get(connection)
+            // The computer offers resume, but this SMS-only HELLO did not.
+            connection.field("capabilities",setOf("mesh",CAP_FILE_RESUME))
+            connection.field("ownCapabilities",SmsReceiveCapabilities.forRoute(true,false).toSet())
+            connection.cancelTransfer("media")
+            assertNull(flush());assertEquals(0,wire.bytes.size())
+            assertEquals("partial",app.queue.pendingCancels(binding.pcId).single().transferId)
+            connection.field("ownCapabilities",SmsReceiveCapabilities.forRoute(false,false).toSet())
+            connection.cancelTransfer("media")
+            assertNotNull(flush())
+        }
     }
 }

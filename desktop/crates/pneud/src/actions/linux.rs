@@ -33,11 +33,13 @@ pub struct DesktopActions {
 pub(super) struct ClipboardCandidate {
     pub(super) child: Option<Child>,
     input: Option<tokio::process::ChildStdin>,
+    parent_pipe: Option<tokio::process::ChildStdin>,
     jobs: Arc<crate::work::Work>,
 }
 impl ClipboardCandidate {
     pub(super) async fn stop(&mut self) {
         self.input.take();
+        self.parent_pipe.take();
         if let Some(mut child) = self.child.take() {
             let _ = child.kill().await;
             let _ = child.wait().await;
@@ -66,6 +68,7 @@ struct Target {
     blocked_pin: Option<pneu_proto::Hash>,
     setup_requests: Vec<crate::ui::window_setup::Decision>,
     revision: String,
+    sms: Option<crate::sms::Target>,
 }
 struct Burst {
     id: u32,
@@ -151,11 +154,30 @@ impl DesktopActions {
         ticket: u128,
         sensitive: bool,
     ) -> Result<PreparedClipboard> {
+        let input = match input {
+            ClipboardInput::Files(files) => {
+                let cache = self.cache.clone();
+                ClipboardInput::Files(
+                    crate::work::blocking(self.jobs.clone(), move || {
+                        named_clipboard_files(files, &cache)
+                    })
+                    .await??,
+                )
+            }
+            input => input,
+        };
         let (mime, bytes) = match &input {
+            ClipboardInput::SecretText(text) => (
+                "application/x-pneu-secret-text".to_owned(),
+                text.0.as_bytes().to_vec(),
+            ),
             ClipboardInput::Text(text) => (
                 "text/plain;charset=utf-8".to_owned(),
                 text.as_bytes().to_vec(),
             ),
+            ClipboardInput::Files(files) => {
+                ("application/x-pneu-files".into(), file_uri_list(files)?)
+            }
             ClipboardInput::Image(file, mime) => {
                 let file = file.clone();
                 let bytes = crate::work::blocking(self.jobs.clone(), move || {
@@ -197,6 +219,7 @@ impl DesktopActions {
         let mut candidate = ClipboardCandidate {
             child: Some(child),
             input: Some(input_pipe),
+            parent_pipe: None,
             jobs: self.jobs.clone(),
         };
         #[cfg(not(test))]
@@ -370,6 +393,13 @@ impl DesktopActions {
                                         "default"|"open" => { if interactions.available() && let Some(file)=target.files.first() && let Some(wait)=notification_open(file,&action_connection,token.as_deref()).await { interactions.push(async move { let _=wait.await; }); } },
                                         "show" => { if let Ok(urls)=target.paths.iter().map(|path| file_uri(path)).collect::<Result<Vec<_>>>() { let _=show_files(&urls,&action_connection,token.as_deref()).await; } else { let _=file_unavailable_notice(&action_connection).await; } },
                                         "link" => { if interactions.available() && let Some(link)=target.link { let wait=begin_open_uri(&link,&action_connection,token.as_deref()).await; interactions.push(async move { let _=wait.await; }); } },
+                                        "sms-code"|"sms-text" => {
+                                            let sender={commands.lock().expect("UI commands").clone()};
+                                            if let Some(target)=target.sms && let Some(sender)=sender {
+                                                let _=sender.try_send(crate::ui::Command::CopySms {target,code:action=="sms-code"});
+                                                let _=action_connection.call_method(Some("org.freedesktop.Notifications"),"/org/freedesktop/Notifications",Some("org.freedesktop.Notifications"),"CloseNotification",&(id,)).await;
+                                            }
+                                        },
                                         "retry" => { if let Some((operation,artifact,device))=target.retry && let Some(commands)=commands.lock().expect("UI commands").clone() { let _=commands.try_send(crate::ui::Command::RetryTransfer {operation,artifact,device}); } },
                                         "folder"|"pair" => { if let Some(commands)=commands.lock().expect("UI commands").clone() { let _=commands.try_send(if action=="folder" { crate::ui::Command::ChooseFolder } else { crate::ui::Command::AddDevice { activation_token: token } }); } },
                                         "remove" => { if let Some(device)=target.device && let Some(commands)=commands.lock().expect("UI commands").clone() { let _=commands.try_send(crate::ui::Command::RemoveDevice { device, activation_token: token }); } },
@@ -488,6 +518,9 @@ impl DesktopActions {
         let mut hints = HashMap::<&str, zbus::zvariant::Value<'_>>::new();
         hints.insert("desktop-entry", zbus::zvariant::Value::from("pneu"));
         hints.insert("urgency", zbus::zvariant::Value::from(notice.urgency));
+        if notice.sms_target.is_some() || notice.summary.ends_with(" more SMS") {
+            hints.insert("category", zbus::zvariant::Value::from("im.received"));
+        }
         if notice.transient {
             hints.insert("transient", zbus::zvariant::Value::from(true));
         }
@@ -568,6 +601,7 @@ impl DesktopActions {
                 blocked_pin: notice.blocked_pin.clone(),
                 setup_requests: notice.setup_requests,
                 revision,
+                sms: notice.sms_target,
             },
         );
         if notice.device.is_some()
@@ -733,6 +767,16 @@ impl PcActions for DesktopActions {
         Ok(())
     }
 
+    async fn screen_locked(&self) -> bool {
+        session_locked().await.unwrap_or(false)
+    }
+    async fn notify_sms(
+        &self,
+        notice: crate::ui::notifications::Notice,
+        replaces: u32,
+    ) -> Result<u32> {
+        self.notice(notice, Vec::new(), None, replaces, None).await
+    }
     async fn clipboard_text(&self, _text: &str) -> Result<()> {
         anyhow::bail!("clipboard writes require the clipboard actor")
     }
@@ -758,15 +802,17 @@ impl PcActions for DesktopActions {
         self.prepare_copy_sensitive(input, ticket, sensitive).await
     }
     async fn install_clipboard(&self, prepared: &mut PreparedClipboard) -> Result<()> {
-        prepared
-            .helper
-            .as_mut()
-            .context("clipboard helper")?
+        let secret = matches!(prepared.input(), ClipboardInput::SecretText(_));
+        let helper = prepared.helper.as_mut().context("clipboard helper")?;
+        let mut pipe = helper
             .input
             .take()
-            .context("clipboard authorization already consumed")?
-            .write_all(b"G")
-            .await?;
+            .context("clipboard authorization already consumed")?;
+        pipe.write_all(b"G").await?;
+        if secret {
+            // Keep the parent-liveness writer open until this serving helper stops.
+            helper.parent_pipe = Some(pipe);
+        }
         Ok(())
     }
     async fn record_clipboard_copy(&self, file: &ReceivedFile) {
@@ -1365,11 +1411,123 @@ async fn begin_open_uri_portal(
         Ok(())
     }))
 }
+// File-list consumers display the URI basename. Keep cache names internal and
+// retain private hard links for exactly the lifetime of the prepared offer.
+pub(crate) fn named_clipboard_files(
+    files: Vec<ReceivedFile>,
+    cache: &Path,
+) -> Result<Vec<ReceivedFile>> {
+    use std::os::unix::fs::MetadataExt;
+    files
+        .into_iter()
+        .map(|mut file| {
+            let Some(name) = file.clipboard_name.take() else {
+                return Ok(file);
+            };
+            anyhow::ensure!(
+                Path::new(&name).file_name() == Some(std::ffi::OsStr::new(&name))
+                    && name != "."
+                    && name != "..",
+                "invalid clipboard filename"
+            );
+            // Startup already sweeps private staging directories, including
+            // aliases left by a crashed clipboard owner.
+            let folder = crate::storage::Folder::open(cache, false)?;
+            crate::storage::staging_directory(&folder)?;
+            let directory = Arc::new(
+                tempfile::Builder::new()
+                    .prefix(".pneu-clipboard-")
+                    .tempdir_in(cache.join(crate::storage::STAGING_DIR))?,
+            );
+            let path = directory
+                .path()
+                .join(crate::storage::local_name(&name, 255));
+            std::fs::hard_link(file.path(), &path)?;
+            let named = platform_fs::open_read(&path)?.metadata()?;
+            let anchored = file.file.metadata()?;
+            anyhow::ensure!(
+                named.dev() == anchored.dev() && named.ino() == anchored.ino(),
+                FileUnavailable
+            );
+            file.path = path;
+            file.clipboard_directory = Some(directory);
+            Ok(file)
+        })
+        .collect()
+}
+
+// Enough for 128 Linux paths of up to PATH_MAX bytes, even if every byte is
+// percent-encoded. File references are independent of the protocol text limit.
+const MAX_CLIPBOARD_FILE_LIST_BYTES: usize = 2 * 1024 * 1024;
+
+// Do not expose a replaced file under an anchored descriptor's old pathname.
+pub(crate) fn file_uri_list(files: &[ReceivedFile]) -> Result<Vec<u8>> {
+    use std::os::unix::fs::MetadataExt;
+    anyhow::ensure!(
+        !files.is_empty() && files.len() <= 128,
+        "invalid clipboard file count"
+    );
+    let mut uris = String::new();
+    for file in files {
+        let current = platform_fs::open_read(file.path())?.metadata()?;
+        let anchored = file.file.metadata()?;
+        anyhow::ensure!(
+            current.dev() == anchored.dev() && current.ino() == anchored.ino(),
+            FileUnavailable
+        );
+        let uri = url::Url::from_file_path(file.path())
+            .map_err(|_| anyhow::anyhow!("clipboard file path must be absolute"))?;
+        uris.push_str(uri.as_str());
+        uris.push_str("\r\n");
+    }
+    anyhow::ensure!(
+        uris.len() <= MAX_CLIPBOARD_FILE_LIST_BYTES,
+        "clipboard file list too large"
+    );
+    Ok(uris.into_bytes())
+}
 fn clipboard_sources(
     mime: String,
     bytes: Vec<u8>,
 ) -> Result<Vec<wl_clipboard_rs::copy::MimeSource>> {
     use wl_clipboard_rs::copy::{MimeSource, MimeType, Source};
+    if mime == "application/x-pneu-files" {
+        let uris = std::str::from_utf8(&bytes)?;
+        let entries: Vec<_> = uris.split("\r\n").filter(|s| !s.is_empty()).collect();
+        anyhow::ensure!(
+            !entries.is_empty() && entries.len() <= 128,
+            "invalid clipboard file list"
+        );
+        for entry in &entries {
+            let uri = url::Url::parse(entry)?;
+            anyhow::ensure!(
+                uri.scheme() == "file" && uri.to_file_path().is_ok(),
+                "invalid clipboard file URI"
+            );
+        }
+        let copied = format!("copy\n{}", entries.join("\n"));
+        return Ok([
+            ("text/uri-list", bytes.clone()),
+            ("application/x-kde4-urilist", bytes),
+            ("x-special/gnome-copied-files", copied.into_bytes()),
+            ("application/x-kde-cutselection", b"0".to_vec()),
+            (crate::ui::clipboard::ORIGIN_MIME, b"pneu".to_vec()),
+        ]
+        .into_iter()
+        .map(|(mime, bytes)| MimeSource {
+            source: Source::Bytes(bytes.into()),
+            mime_type: MimeType::Specific(mime.into()),
+        })
+        .collect());
+    }
+    if mime == "application/x-pneu-secret-text" {
+        let mut sources = clipboard_sources("text/plain;charset=utf-8".into(), bytes)?;
+        sources.push(MimeSource {
+            source: Source::Bytes(b"secret".to_vec().into()),
+            mime_type: MimeType::Specific("x-kde-passwordManagerHint".into()),
+        });
+        return Ok(sources);
+    }
     if mime == "application/x-pneu-formats" {
         anyhow::ensure!(bytes.len() >= 8, "invalid clipboard formats header");
         let length = u64::from_be_bytes(bytes[..8].try_into()?) as usize;
@@ -1408,8 +1566,52 @@ fn clipboard_sources(
     });
     Ok(sources)
 }
+fn clipboard_hashes(sources: &[wl_clipboard_rs::copy::MimeSource]) -> Vec<String> {
+    use sha2::{Digest, Sha256};
+    // Control bytes are not clipboard content: fingerprinting KDE's "0" copy
+    // marker would incorrectly suppress a later user text selection of "0".
+    sources
+        .iter()
+        .filter_map(|source| {
+            if source.mime_type
+                == wl_clipboard_rs::copy::MimeType::Specific(
+                    crate::ui::clipboard::ORIGIN_MIME.into(),
+                )
+                || source.mime_type
+                    == wl_clipboard_rs::copy::MimeType::Specific(
+                        "application/x-kde-cutselection".into(),
+                    )
+                || source.mime_type
+                    == wl_clipboard_rs::copy::MimeType::Specific("x-kde-passwordManagerHint".into())
+            {
+                return None;
+            }
+            if let wl_clipboard_rs::copy::Source::Bytes(bytes) = &source.source {
+                Some(hex::encode(Sha256::digest(bytes)))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+// Only the dedicated helper process calls this: neither daemon death nor a
+// wedged daemon may leave a secret selection serving beyond its deadline.
+fn guard_secret_lifetime(
+    input: impl std::io::Read + Send + 'static,
+    lifetime: std::time::Duration,
+) {
+    std::thread::spawn(move || {
+        std::thread::sleep(lifetime);
+        std::process::exit(0);
+    });
+    std::thread::spawn(move || {
+        let _ = std::io::copy(&mut { input }, &mut std::io::sink());
+        std::process::exit(0); // Parent pipe closed (including SIGKILL).
+    });
+}
 pub fn clipboard_helper(mime: String, ticket: u128) -> Result<()> {
     use std::io::{Read, Write};
+    let secret = mime == "application/x-pneu-secret-text";
     let mut bytes = Vec::new();
     let mut input = std::io::stdin().lock();
     let mut length = [0; 8];
@@ -1427,26 +1629,8 @@ pub fn clipboard_helper(mime: String, ticket: u128) -> Result<()> {
     );
     let mut options = wl_clipboard_rs::copy::Options::new();
     options.foreground(true);
-    use sha2::{Digest, Sha256};
     let mut sources = clipboard_sources(mime, bytes)?;
-    let hashes = sources
-        .iter()
-        .filter_map(|source| {
-            if source.mime_type
-                == wl_clipboard_rs::copy::MimeType::Specific(
-                    crate::ui::clipboard::ORIGIN_MIME.into(),
-                )
-            {
-                return None;
-            }
-            if let wl_clipboard_rs::copy::Source::Bytes(bytes) = &source.source {
-                Some(hex::encode(Sha256::digest(bytes)))
-            } else {
-                None
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ");
+    let hashes = clipboard_hashes(&sources).join(" ");
     if std::env::var("PNEU_CLIPBOARD_SENSITIVE").as_deref() == Ok("1") {
         sources.push(wl_clipboard_rs::copy::MimeSource {
             source: wl_clipboard_rs::copy::Source::Bytes(b"secret".to_vec().into()),
@@ -1467,6 +1651,13 @@ pub fn clipboard_helper(mime: String, ticket: u128) -> Result<()> {
     let mut commit = [0];
     input.read_exact(&mut commit)?;
     anyhow::ensure!(commit == *b"G", "clipboard helper canceled");
+    drop(input);
+    if secret {
+        guard_secret_lifetime(
+            std::io::stdin(),
+            std::time::Duration::from_secs(crate::sms::CLEAR_AFTER_SECS),
+        );
+    }
     selection.serve()?;
     Ok(())
 }
@@ -1476,6 +1667,177 @@ mod clipboard_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cached_clipboard_files_keep_real_names_and_release_private_links() -> Result<()> {
+        let dir = crate::test_support::scratch()?;
+        let path = dir.path().join(".pneu-cache-random-documento.pdf");
+        std::fs::write(&path, b"%PDF fixture")?;
+        let input = ReceivedFile::open(&path)?.with_clipboard_name("documento.pdf".into());
+        let files = named_clipboard_files(vec![input], dir.path())?;
+        let link = files[0].path().to_owned();
+        assert_eq!(link.file_name().unwrap(), "documento.pdf");
+        let list = String::from_utf8(file_uri_list(&files)?)?;
+        assert!(list.ends_with("/documento.pdf\r\n"));
+        assert!(!list.contains(".pneu-cache-"));
+        std::fs::remove_file(&path)?;
+        assert_eq!(std::fs::read(&link)?, b"%PDF fixture");
+        let clone = files.clone();
+        drop(files);
+        assert!(link.exists());
+        drop(clone);
+        assert!(!link.parent().unwrap().exists());
+        Ok(())
+    }
+    #[test]
+    fn received_clipboard_files_offer_escaped_uris_and_copy_semantics() -> Result<()> {
+        let dir = crate::test_support::scratch()?;
+        let mut files = Vec::new();
+        for name in ["one space.png", "two#?.jpg", "three-é.pdf"] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, b"synthetic file")?;
+            files.push(ReceivedFile::open(&path)?);
+        }
+        let bytes = file_uri_list(&files)?;
+        let text = std::str::from_utf8(&bytes)?;
+        assert!(text.contains("one%20space.png\r\n"));
+        assert!(text.contains("two%23%3F.jpg\r\n"));
+        assert!(text.contains("three-%C3%A9.pdf\r\n"));
+        let sources = clipboard_sources("application/x-pneu-files".into(), bytes.clone())?;
+        let payload = |mime: &str| -> &[u8] {
+            let source = sources
+                .iter()
+                .find(|s| s.mime_type == wl_clipboard_rs::copy::MimeType::Specific(mime.into()))
+                .unwrap();
+            let wl_clipboard_rs::copy::Source::Bytes(bytes) = &source.source else {
+                panic!("expected bytes")
+            };
+            bytes
+        };
+        assert_eq!(sources.len(), 5);
+        let hashes = clipboard_hashes(&sources);
+        assert_eq!(hashes.len(), 3);
+        use sha2::{Digest, Sha256};
+        assert!(!hashes.contains(&hex::encode(Sha256::digest(b"0"))));
+        assert_eq!(payload("text/uri-list"), bytes);
+        assert_eq!(payload("application/x-kde4-urilist"), bytes);
+        assert_eq!(payload("application/x-kde-cutselection"), b"0");
+        assert_eq!(
+            payload("x-special/gnome-copied-files"),
+            format!(
+                "copy\n{}",
+                text.trim_end_matches("\r\n").replace("\r\n", "\n")
+            )
+            .as_bytes()
+        );
+        assert!(
+            !sources
+                .iter()
+                .any(|s| s.mime_type
+                    == wl_clipboard_rs::copy::MimeType::Specific("image/png".into()))
+        );
+        assert!(file_uri_list(&[]).is_err());
+        assert!(
+            clipboard_sources(
+                "application/x-pneu-files".into(),
+                b"https://example.invalid/\r\n".to_vec()
+            )
+            .is_err()
+        );
+        std::fs::rename(files[0].path(), dir.path().join("moved"))?;
+        std::fs::write(files[0].path(), b"replacement")?;
+        assert!(file_uri_list(&files).is_err());
+        Ok(())
+    }
+    #[test]
+    fn received_clipboard_files_fit_128_long_filenames() -> Result<()> {
+        let dir = crate::test_support::scratch()?;
+        let mut files = Vec::new();
+        for i in 0..128 {
+            let name = format!("{i:03}{}.pdf", "a".repeat(120));
+            assert_eq!(name.len(), 127);
+            let path = dir.path().join(name);
+            std::fs::write(&path, b"synthetic file")?;
+            files.push(ReceivedFile::open(&path)?);
+        }
+        let bytes = file_uri_list(&files)?;
+        assert!(bytes.len() > pneu_proto::MAX_CLIPBOARD_BYTES);
+        assert_eq!(std::str::from_utf8(&bytes)?.lines().count(), 128);
+        assert_eq!(
+            clipboard_sources("application/x-pneu-files".into(), bytes)?.len(),
+            5
+        );
+        Ok(())
+    }
+    #[test]
+    fn secret_clipboard_keeps_origin_and_history_exclusion_without_hashing_markers() -> Result<()> {
+        use sha2::{Digest, Sha256};
+        let sources =
+            clipboard_sources("application/x-pneu-secret-text".into(), b"482913".to_vec())?;
+        for (mime, expected) in [
+            (crate::ui::clipboard::ORIGIN_MIME, b"pneu".as_slice()),
+            ("x-kde-passwordManagerHint", b"secret".as_slice()),
+            ("text/plain;charset=utf-8", b"482913".as_slice()),
+        ] {
+            assert!(sources.iter().any(|source| {
+                source.mime_type == wl_clipboard_rs::copy::MimeType::Specific(mime.into())
+                    && matches!(&source.source, wl_clipboard_rs::copy::Source::Bytes(bytes) if bytes.as_ref() == expected)
+            }));
+        }
+        assert_eq!(
+            clipboard_hashes(&sources),
+            vec![hex::encode(Sha256::digest(b"482913"))]
+        );
+        Ok(())
+    }
+    #[test]
+    fn secret_helper_exits_on_own_deadline_and_parent_pipe_eof() -> Result<()> {
+        use std::io::{BufRead, Write};
+        const CHILD: &str = "PNEU_TEST_SECRET_GUARD";
+        if let Ok(mode) = std::env::var(CHILD) {
+            let duration = if mode == "deadline" { 250 } else { 10_000 };
+            guard_secret_lifetime(std::io::stdin(), std::time::Duration::from_millis(duration));
+            println!("GUARD READY");
+            std::io::stdout().flush()?;
+            std::thread::park();
+            unreachable!();
+        }
+        for mode in ["deadline", "eof"] {
+            let mut child = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", "actions::linux::tests::secret_helper_exits_on_own_deadline_and_parent_pipe_eof", "--nocapture"])
+                .env(CHILD, mode)
+                .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
+            let mut output = std::io::BufReader::new(child.stdout.take().unwrap());
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if output.read_line(&mut line)? == 0 {
+                    break;
+                }
+                if line.contains("GUARD READY") {
+                    break;
+                }
+            }
+            assert!(line.contains("GUARD READY"));
+            assert!(child.try_wait()?.is_none());
+            if mode == "eof" {
+                drop(child.stdin.take());
+            }
+            let started = std::time::Instant::now();
+            loop {
+                if let Some(status) = child.try_wait()? {
+                    assert!(status.success());
+                    break;
+                }
+                if started.elapsed() > std::time::Duration::from_secs(2) {
+                    child.kill()?;
+                    child.wait()?;
+                    panic!("secret guard did not exit on {mode}");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        Ok(())
+    }
     #[test]
     fn anonymous_clipboard_backing_is_private_unlinked_and_descriptor_bound() -> Result<()> {
         use std::os::unix::fs::MetadataExt;
@@ -3633,6 +3995,78 @@ mod tests {
         drop(server);
         bus.kill().await?;
         bus.wait().await?;
+        Ok(())
+    }
+}
+
+/// Prefer logind; screensaver is the per-session fallback. Unknown permits copy.
+async fn session_locked() -> Option<bool> {
+    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        if let Ok(bus) = zbus::Connection::system().await {
+            if let Ok(manager) = zbus::Proxy::new(
+                &bus,
+                "org.freedesktop.login1",
+                "/org/freedesktop/login1",
+                "org.freedesktop.login1.Manager",
+            )
+            .await
+            {
+                let path: Result<zbus::zvariant::OwnedObjectPath, _> = manager
+                    .call("GetSessionByPID", &(std::process::id(),))
+                    .await;
+                if let Ok(path) = path {
+                    if let Ok(session) = zbus::Proxy::new(
+                        &bus,
+                        "org.freedesktop.login1",
+                        path,
+                        "org.freedesktop.login1.Session",
+                    )
+                    .await
+                    {
+                        if let Ok(locked) = session.get_property::<bool>("LockedHint").await {
+                            return Some(locked);
+                        }
+                    }
+                }
+            }
+        }
+        let bus = zbus::Connection::session().await.ok()?;
+        let proxy = zbus::Proxy::new(
+            &bus,
+            "org.freedesktop.ScreenSaver",
+            "/ScreenSaver",
+            "org.freedesktop.ScreenSaver",
+        )
+        .await
+        .ok()?;
+        proxy.call::<_, _, bool>("GetActive", &()).await.ok()
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+#[cfg(test)]
+mod sms_marker_tests {
+    use super::*;
+    #[test]
+    fn sms_secret_offer_carries_history_exclusion_and_origin() -> Result<()> {
+        use wl_clipboard_rs::copy::{MimeType, Source};
+        for text in ["482913", "Your code is AB12CD", "Tu código es 4821 o 9921"] {
+            let sources = clipboard_sources(
+                "application/x-pneu-secret-text".into(),
+                text.as_bytes().to_vec(),
+            )?;
+            assert!(sources.iter().any(|s| s.mime_type
+                == MimeType::Specific("x-kde-passwordManagerHint".into())
+                && matches!(&s.source,Source::Bytes(b) if b.as_ref()==b"secret")));
+            assert!(sources.iter().any(
+                |s| s.mime_type == MimeType::Specific(crate::ui::clipboard::ORIGIN_MIME.into())
+            ));
+            assert!(sources.iter().any(|s| s.mime_type
+                == MimeType::Specific("text/plain;charset=utf-8".into())
+                && matches!(&s.source,Source::Bytes(b) if b.as_ref()==text.as_bytes())));
+        }
         Ok(())
     }
 }

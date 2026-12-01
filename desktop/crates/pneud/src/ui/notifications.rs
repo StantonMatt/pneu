@@ -13,6 +13,7 @@ pub struct Notice {
     pub device: Option<pneu_proto::Id>,
     pub blocked_pin: Option<pneu_proto::Hash>,
     pub setup_requests: Vec<super::window_setup::Decision>,
+    pub sms_target: Option<crate::sms::Target>,
 }
 impl Notice {
     pub fn new(summary: impl Into<String>) -> Self {
@@ -27,6 +28,7 @@ impl Notice {
             device: None,
             blocked_pin: None,
             setup_requests: Vec::new(),
+            sms_target: None,
         }
     }
     pub fn file(

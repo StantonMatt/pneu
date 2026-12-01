@@ -65,6 +65,7 @@ suspend fun AppGraph.removeSetupMember(confirmed:ConfirmedSetupMember):Boolean=w
         val before=preferences.read()
         if(!confirmed.matches(before))return@withBindingLifecycle false
         preferences.edit {SetupTransactions.remove(it,key,setupGeneration)}
+        recheckSmsLinkLocked()
         cancelRemovedAttempt(setOf(key));true
     }
 }
@@ -76,6 +77,7 @@ internal suspend fun AppGraph.withdrawSetup(binding:DeliveryBinding,generation:L
     check(current()) {"Connection changed"}
     var removed=emptyList<Peer>()
     preferences.edit {removed=SetupTransactions.withdraw(it,binding,generation)}
+    recheckSmsLinkLocked()
     removed.forEach {changed(it);connection.retryPeer(it.pin)}
     connection.attempt.value?.let {endPairing(it)}
     for(peer in removed)completePeerReset(peer.deviceId)
@@ -89,6 +91,7 @@ internal suspend fun AppGraph.receiveSetupMembers(binding:DeliveryBinding,genera
     if(p.membership.setupId!=setupId || body["setup_id"].asString!=setupId || p.membership.generation!=generation)throw SetupUnavailable()
     if(p.membership.denies(binding.pcId,binding.pin))throw RemovedSetupSender()
     val (duplicate,plan)=preferences.receiveMembers(binding,generation,setupId,body,self,a,queue,current=current)
+    recheckSmsLinkLocked()
     plan?.let {
         it.removed.forEach {peer->changed(peer);connection.retryPeer(peer.pin)}
         cancelRemovedAttempt(it.removedKeys)
@@ -112,6 +115,7 @@ internal suspend fun AppGraph.reconcileSetupCandidatesLocked() {
         if(current.generation!=state.generation)return@edit
         SetupTransactions.commit(data,SetupReconcile.retained(current,PeerRegistry.read(data),p.deviceId,attempt))
     }}
+    recheckSmsLinkLocked()
     for(id in preferences.read().resetPeers)completePeerReset(id)
 }
 

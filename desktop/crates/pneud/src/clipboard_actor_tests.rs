@@ -47,6 +47,7 @@ fn remote(token: u64, source: u8, hlc: u64, value: &str) -> Operation {
         offer: None,
         received: true,
         legacy: false,
+        file_group: None,
         restore: false,
         repair: false,
         observation: None,
@@ -174,6 +175,7 @@ impl Compositor {
                     self.live.insert(ticket);
                     self.installed.insert(ticket, operation.clone());
                     self.pending.push_back(Event::Prepared {
+                        payload: None,
                         ticket,
                         hashes: match operation.payload.as_deref() {
                             Some(Payload::Content(content)) => self.state.hashes(content),
@@ -420,6 +422,7 @@ fn stale_read_clock_prepare_marker_and_timeout_tokens_have_no_effect() {
             }),
         },
         Event::Prepared {
+            payload: None,
             ticket: 999,
             hashes: vec![[1; 32]],
         },
@@ -621,6 +624,7 @@ fn filtered_and_targetless_local_observations_cancel_slow_preparation_and_fence_
         assert!(model.state.register.as_ref().unwrap().hlc > 100);
         let winner = model.state.register.clone();
         model.event(Event::Prepared {
+            payload: None,
             ticket: 1,
             hashes: vec![[0; 32]],
         });
@@ -1016,6 +1020,7 @@ fn review_stale_prepared_hashes_do_not_enter_history() {
         .map(|x| (x.id.clone(), x.hashes.clone()))
         .collect::<Vec<_>>();
     model.event(Event::Prepared {
+        payload: None,
         ticket: 1,
         hashes: vec![[99; 32]],
     });
@@ -1230,6 +1235,7 @@ fn randomized_interleavings(mut seed: u64, seconds: u64, case_limit: u64) {
                         .recipients,
                 },
                 9 => Event::Prepared {
+                    payload: None,
                     ticket: 1_000_000 + token as u128,
                     hashes: vec![[99; 32]],
                 },
@@ -1562,6 +1568,7 @@ fn probe_restart_at_each_install_and_finalize_stage() {
         let mut durable_key = None;
         if phase >= 1 {
             state.step(Event::Prepared {
+                payload: None,
                 ticket,
                 hashes: state.fingerprint_key.hashes(&op.hashes),
             });
@@ -1716,6 +1723,7 @@ fn every_install_terminal_path_retires_legacy_clock_and_ignores_late_results() {
                 }),
             },
             Event::Prepared {
+                payload: None,
                 ticket: 1,
                 hashes: vec![[99; 32]],
             },
@@ -1786,6 +1794,7 @@ fn saturated_admitted_receipts_and_local_burst_share_the_pending_cap() {
     let mut state = State::default();
     state.step(Event::Submit(remote(1, 2, 1, "same")));
     state.step(Event::Prepared {
+        payload: None,
         ticket: 1,
         hashes: vec![],
     });
@@ -2087,6 +2096,7 @@ fn repair_rejects_prepared_bytes_that_no_longer_match_the_winner() {
         .pending
         .retain(|event| !matches!(event, Event::Prepared { .. }));
     model.event(Event::Prepared {
+        payload: None,
         ticket,
         hashes: hashes(&content("changed file")),
     });
@@ -3630,4 +3640,158 @@ fn a_fresh_local_selection_retires_queued_receives_before_they_can_get_a_new_clo
             assert!(m.state.register.as_ref().unwrap().hlc > 500);
         }
     }
+}
+
+#[test]
+fn received_file_group_expands_at_same_key_only_until_newer_content_wins() {
+    for local in [false, true] {
+        let mut c = Compositor::default();
+        let mut first = remote(1, 2, 100, "first file");
+        first.file_group = Some(id(90));
+        c.event(Event::Submit(first));
+        c.settle();
+        let key = c.state.register.clone();
+        let mut second = remote(2, 2, 100, "first and second files");
+        second.file_group = Some(id(90));
+        c.event(Event::Submit(second.clone()));
+        c.settle();
+        assert_eq!(c.os, Some(content("first and second files")));
+        assert_eq!(c.state.register, key, "expansion must not mint a new clock");
+        if local {
+            c.copy(3, Some(content("newer text")), &[2]);
+        } else {
+            c.event(Event::Submit(remote(3, 3, 101, "newer text")));
+        }
+        c.settle();
+        let current = c.state.register.clone();
+        let mut late = remote(4, 2, 100, "late third file");
+        late.file_group = Some(id(90));
+        c.event(Event::Submit(late));
+        c.settle();
+        assert_eq!(c.os, Some(content("newer text")));
+        assert_eq!(c.state.register, current);
+    }
+}
+
+#[test]
+fn unrelated_file_group_cannot_reuse_an_applied_key() {
+    let mut c = Compositor::default();
+    let mut first = remote(1, 2, 100, "first group");
+    first.file_group = Some(id(90));
+    c.event(Event::Submit(first));
+    c.settle();
+    let mut unrelated = remote(2, 2, 100, "unrelated group");
+    unrelated.file_group = Some(id(91));
+    c.event(Event::Submit(unrelated));
+    c.settle();
+    assert_eq!(c.os, Some(content("first group")));
+}
+
+#[test]
+fn sms_timer_clear_does_not_become_a_new_human_clipboard_change() {
+    let mut state = State::default();
+    let mut operation = remote(1, 1, 100, "482913");
+    operation.content = None;
+    operation.hashes.clear();
+    operation.payload = Some(Arc::new(Payload::Input(
+        crate::actions::ClipboardInput::SecretText(crate::sms::SecretText("482913".into(), true)),
+    )));
+    state.register = operation.key.clone();
+    state.current = Some(operation);
+    state.owner = Some(7);
+    state.last_marker = Some(7);
+    state.os_current = true;
+    state.step(Event::SecretClearing(7));
+    state.step(Event::Observe {
+        kind: ObservationKind::Local,
+        history: None,
+
+        token: 2,
+        id: id(2),
+        offer: None,
+        origin: false,
+        clear: true,
+    });
+    assert!(state.observation.is_none());
+    assert_eq!(state.register.as_ref().unwrap().hlc, 100);
+    state.step(Event::Stopped(7));
+    assert!(state.current.is_none());
+    let effects = state.step(Event::Submit(remote(3, 1, 101, "773122")));
+    assert!(
+        effects.iter().any(|e| matches!(e, Effect::Prepare { .. })),
+        "a newer SMS still wins after the owned clear"
+    );
+}
+
+#[test]
+fn secret_manager_echo_is_removed_from_retained_mixed_payload_and_manual_recipients() {
+    let mut model = Compositor::default();
+    model.state.mode = ClipboardMode::Manual;
+    let secret = model.state.hashes(&content("482913"))[0];
+    model.state.secret_hashes.push_back(secret);
+    let mixed = Content::Formats("482913".into(), b"human image".to_vec());
+    let mut recipients = offer(1, &[2, 3]);
+    model
+        .state
+        .exclude_received_representations(&mixed, &mut recipients);
+    assert!(recipients.recipients.iter().all(|r| !r.text && r.image));
+    model.copy(20, Some(mixed), &[2, 3]);
+    model.settle();
+    let current = model.state.current.as_ref().unwrap();
+    assert!(
+        matches!(current.payload.as_deref(), Some(Payload::Content(Content::Image(bytes))) if bytes == b"human image")
+    );
+    model.event(Event::Share {
+        token: 30,
+        id: id(30),
+        source: id(1),
+        offer: offer(30, &[2, 3]),
+    });
+    model.settle();
+    assert_eq!(model.published.len(), 1);
+    let shared = &model.published[0];
+    assert!(matches!(&shared.content, Some(Content::Image(bytes)) if bytes == b"human image"));
+    assert!(
+        shared
+            .offer
+            .as_ref()
+            .unwrap()
+            .recipients
+            .iter()
+            .all(|r| !r.text && r.image)
+    );
+}
+
+#[tokio::test]
+async fn secret_manager_mixed_echo_never_records_secret_text_in_history() -> anyhow::Result<()> {
+    let dir = crate::test_support::scratch()?;
+    let store = crate::store::Store::open(&dir.path().join("state.sqlite3"))?;
+    store.history_configure(true, true).await?;
+    let mut state = State::default();
+    let hash = state.hashes(&content("482913"))[0];
+    state.secret_hashes.push_back(hash);
+    state.step(Event::Observe {
+        kind: ObservationKind::Local,
+        token: 1,
+        id: id(1),
+        offer: None,
+        origin: false,
+        clear: false,
+        history: store.history_capture(),
+    });
+    let effects = state.step(Event::Read {
+        token: 1,
+        content: Some(Content::Formats("482913".into(), b"human image".to_vec())),
+        fingerprints: vec![],
+        debounce: false,
+    });
+    let captured: Vec<_> = effects
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::RecordHistory { content, .. } => Some(content),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(captured, vec![&Content::Image(b"human image".to_vec())]);
+    Ok(())
 }

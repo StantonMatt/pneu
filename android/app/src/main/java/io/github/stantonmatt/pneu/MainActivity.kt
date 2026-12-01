@@ -175,6 +175,7 @@ internal fun PneuScreen(requested: String? = null, refresh: Int = 0, consume: ()
     var unpair by remember { mutableStateOf<ConfirmedBinding?>(null) }
     var actionError by remember {mutableStateOf<Pair<UiFeedback,(() -> Unit)?>?>(null)}
     val actions=remember {UiActions {message,retry->actionError=UiFeedback(message) to retry}}
+    val smsCompanion=rememberSmsCompanion(refresh)
     // Linking your devices: requests, Remove from all devices, and Home's one-time messages.
     val setupStore=context.setupUi
     val setupUi by setupStore.state.collectAsState()
@@ -219,7 +220,7 @@ internal fun PneuScreen(requested: String? = null, refresh: Int = 0, consume: ()
     }
     LaunchedEffect(removeRequest) {removeRequest?.let {askRemove(it);consumeRemove()}}
     var health by remember { mutableStateOf(Health(true,true,true,true)) }
-    LaunchedEffect(refresh,p.recordings,p.neverSleeping,p.notificationConsent.enabled) { health=withContext(Dispatchers.IO) {context.health()} }
+    LaunchedEffect(refresh,p.recordings,p.neverSleeping,p.notificationConsent.enabled,p.sms,p.devices,smsCompanion.associated) { health=withContext(Dispatchers.IO) {context.health()} }
     LaunchedEffect(p.setup,p.deviceId,SetupPresentation.hasDevices(p)) { if(screen == null && p.deviceId.isNotEmpty()) navigate(if(!p.setup) "setup" else if(!SetupPresentation.hasDevices(p) && !p.pairingLost) "pair" else "home") }
     LaunchedEffect(requested) { requested?.let { navigate(it); consume() } }
     LaunchedEffect(p.peer,pairingAttempt,p.pairingLost,SetupPresentation.hasDevices(p)) { if(pairingAttempt!=null || !p.pairingLost && p.peer != null && screen != "pair") actions.run(resources.getString(R.string.ui_error_connection)) {PneuService.start(context)}
@@ -278,13 +279,13 @@ internal fun PneuScreen(requested: String? = null, refresh: Int = 0, consume: ()
         try {events.collect {backProgress=it.progress};navigate(when(screen) {"permissions"->permissionOrigin;"notifications"->"settings";else->"home"})}
         finally {backProgress=0f}
     }
-    CompositionLocalProvider(LocalUiActions provides actions) {
+    CompositionLocalProvider(LocalUiActions provides actions,LocalSmsCompanion provides smsCompanion) {
     PneuTheme(dark=dark) {
         val background=LocalPneuColors.current.bg
         Surface(Modifier.fillMaxSize().graphicsLayer {scaleX=1f-backProgress*.06f;scaleY=scaleX;shape=RoundedCornerShape((24*backProgress).dp);clip=backProgress>0f},color=background) {
             AnimatedContent(screen,transitionSpec={fadeIn(androidx.compose.animation.core.tween(PneuMotion.short)) togetherWith fadeOut(androidx.compose.animation.core.tween(PneuMotion.short))},label="Screen") { visibleScreen ->
             when(visibleScreen) {
-                "setup","permissions" -> SetupScreen(visibleScreen=="setup",health,refresh,{ navigate(permissionOrigin) },{scope.launch {health=withContext(Dispatchers.IO) {context.health()}}}) {
+                "setup","permissions" -> SetupScreen(visibleScreen=="setup",health,refresh,{ navigate(permissionOrigin) },{smsCompanion.refresh();scope.launch {health=withContext(Dispatchers.IO) {context.health()}}}) {
                     scope.launch {if(actions.run(resources.getString(R.string.ui_error_setup)) {app.preferences.toggle("setup",true)})navigate("pair")}
                 }
                 "pair" -> {
@@ -524,7 +525,13 @@ internal fun PneuScreen(requested: String? = null, refresh: Int = 0, consume: ()
     val context=LocalContext.current;val resources=LocalResources.current; val scope=rememberCoroutineScope();val actions=LocalUiActions.current
     val phoneSettings by context.graph.prefs.collectAsState()
     var recheck by remember { mutableIntStateOf(0) }; var returnedFromSleeping by remember { mutableStateOf(false) }
-    val checked=remember(health,refresh,recheck) { context.health() }
+    val permissionPrefs by context.graph.prefs.collectAsState()
+    val companion=LocalSmsCompanion.current ?: rememberSmsCompanion(refresh)
+    // The retained model can outlive a last-unpair removal; reread CDM on entry.
+    LaunchedEffect(Unit) {if(Build.VERSION.SDK_INT>=37)companion.refresh()}
+    DisposableEffect(Unit) {onDispose {companion.clearFailure()}}
+    val checked=remember(health,refresh,recheck,permissionPrefs,companion.associated) { context.health() }
+    val requestSms=smsPermissionRequest(refresh) {recheck++;repair()}
     val permissions=rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
         recheck++;context.graph.requestMediaScan()
     }
@@ -565,6 +572,8 @@ internal fun PneuScreen(requested: String? = null, refresh: Int = 0, consume: ()
                     context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_DETAIL_SETTINGS).putExtra(Settings.EXTRA_NOTIFICATION_LISTENER_COMPONENT_NAME,
                         android.content.ComponentName(context,PhoneNotificationListener::class.java).flattenToString()))
                 }
+                if(permissionPrefs.sms)PermissionRow(resources.getString(R.string.perm_sms),R.drawable.ic_sms,checked.sms,resources.getString(if(PermissionRequests.settings(activity,Manifest.permission.RECEIVE_SMS))R.string.action_settings else R.string.action_allow),if(!checked.sms && PermissionRequests.settings(activity,Manifest.permission.RECEIVE_SMS))resources.getString(R.string.perm_denied) else null) {requestSms()}
+                if(SmsCompanionLinks.visible(permissionPrefs))PermissionRow(resources.getString(R.string.perm_sms_codes),R.drawable.ic_link,companion.associated,resources.getString(R.string.action_link),if(companion.failed)resources.getString(R.string.sms_companion_not_found) else null,enabled=!companion.busy) {companion.associate(permissionPrefs.devices)}
                 val limited=context.granted(Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED) && !checked.photos
                 val photoAction=PermissionPolicy.photoAction(limited,PermissionRequests.asked(context,Manifest.permission.READ_MEDIA_IMAGES),activity.shouldShowRequestPermissionRationale(Manifest.permission.READ_MEDIA_IMAGES) || activity.shouldShowRequestPermissionRationale(Manifest.permission.READ_MEDIA_VIDEO))
                 // Play's prominent disclosure: say what is sent automatically next to the button that requests media access.
@@ -582,11 +591,11 @@ internal fun PneuScreen(requested: String? = null, refresh: Int = 0, consume: ()
         }
     }
 }
-@Composable private fun PermissionRow(title: String, icon: Int, done: Boolean, action: String, detail: String? = null, divider:Boolean=true, click: () -> Unit) {
+@Composable private fun PermissionRow(title: String, icon: Int, done: Boolean, action: String, detail: String? = null, divider:Boolean=true, enabled:Boolean=true, click: () -> Unit) {
     Row(Modifier.fillMaxWidth().pneuRow(divider,66.dp).heightIn(min=if(detail==null)60.dp else 68.dp).padding(horizontal=16.dp,vertical=8.dp),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(16.dp)) {
         Box(Modifier.size(36.dp).background(LocalPneuColors.current.fill,RoundedCornerShape(11.dp)),contentAlignment=Alignment.Center){Symbol(icon,modifier=Modifier.size(20.dp),tint=LocalPneuColors.current.text2)}
         Column(Modifier.weight(1f)) {Text(title,style=MaterialTheme.typography.bodyLarge);if(detail!=null) Text(detail,style=MaterialTheme.typography.bodyMedium,color=MaterialTheme.colorScheme.onSurfaceVariant)}
-        if(done) Symbol(R.drawable.ic_check_circle,stringResource(R.string.cd_granted),tint=MaterialTheme.colorScheme.primary) else PneuButton(click,kind=ButtonKind.SmallTonal,contentPadding=PaddingValues(horizontal=16.dp)) {Text(action)}
+        if(done) Symbol(R.drawable.ic_check_circle,stringResource(R.string.cd_granted),tint=MaterialTheme.colorScheme.primary) else PneuButton(click,enabled=enabled,kind=ButtonKind.SmallTonal,contentPadding=PaddingValues(horizontal=16.dp)) {Text(action)}
     }
 }
 
@@ -887,6 +896,14 @@ internal fun pairingScanBlocked(attemptPending:Boolean,installed:Boolean,expired
     val history by app.savedClips.state.collectAsState()
     var historyOff by rememberSaveable {mutableStateOf(false)}
     var renaming by rememberSaveable {mutableStateOf(false)}
+    val companion=LocalSmsCompanion.current ?: rememberSmsCompanion(refresh)
+    // The retained model can outlive a last-unpair removal; reread CDM on entry.
+    LaunchedEffect(Unit) {if(Build.VERSION.SDK_INT>=37)companion.refresh()}
+    DisposableEffect(Unit) {onDispose {companion.clearFailure()}}
+    LaunchedEffect(companion.failed) {
+        if(companion.failed && companion.fromSettings && snackbar.showSnackbar(resources.getString(R.string.sms_companion_not_found),resources.getString(R.string.action_try_again),duration=SnackbarDuration.Long)==SnackbarResult.ActionPerformed)companion.associate(app.prefs.value.devices,settings=true)
+    }
+    val requestSms=smsPermissionRequest(refresh,onPermissionGranted={if(Build.VERSION.SDK_INT>=37)companion.associate(app.prefs.value.devices,settings=true)}) {scope.launch {actions.run(resources.getString(R.string.ui_error_setting)) {app.preferences.toggle("sms",true)}}}
     var pendingMedia by rememberSaveable {mutableStateOf("")}
     fun mediaPermissionFor(key:String)=if(key=="recordings")Manifest.permission.READ_MEDIA_VIDEO else Manifest.permission.READ_MEDIA_IMAGES
     LaunchedEffect(refresh,pendingMedia) {if(pendingMedia.isNotEmpty() && context.granted(mediaPermissionFor(pendingMedia))) {val key=pendingMedia;if(actions.run(resources.getString(R.string.ui_error_setting)) {app.preferences.toggle(key,true)})pendingMedia=""}}
@@ -896,6 +913,7 @@ internal fun pairingScanBlocked(attemptPending:Boolean,installed:Boolean,expired
     }
     val tailscaleInstalled=rememberTailscaleInstalled()
     fun toggle(key: String,value: Boolean) {
+        if(key=="sms" && value) {requestSms();return}
         if((key=="wifi" && !value && !p.tailscale)||(key=="tailscale" && !value && !p.wifi)) {scope.launch {snackbar.showSnackbar(resources.getString(R.string.snackbar_need_route))};return}
         if(!value && pendingMedia==key)pendingMedia=""
         if(value && key in listOf("screenshots","photos","recordings") && !context.granted(mediaPermissionFor(key))) {
@@ -913,6 +931,7 @@ internal fun pairingScanBlocked(attemptPending:Boolean,installed:Boolean,expired
                     ToggleRow(resources.getString(R.string.pref_screenshots),p.screenshots,divider=false) {toggle("screenshots",it)}
                     ToggleRow(resources.getString(R.string.pref_photos),p.photos) {toggle("photos",it)}
                     ToggleRow(resources.getString(R.string.pref_recordings),p.recordings) {toggle("recordings",it)}
+                    ToggleRow(resources.getString(R.string.pref_sms),p.sms,detail=when { !health.sms->resources.getString(R.string.sms_access_off);SmsCompanionLinks.visible(p) && !companion.associated->resources.getString(R.string.sms_codes_unlinked);else->null}) {toggle("sms",it)}
                 }
                 Header(resources.getString(R.string.group_sharing))
                 PneuCard {

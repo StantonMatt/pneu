@@ -129,6 +129,7 @@ impl Core {
         let changed = self.mesh.changed.clone();
         let mesh = self.mesh.clone();
         let incoming = self.setup_incoming.clone();
+        let sms = self.sms.clone();
         move |delta| {
             let notify_mesh = delta.roster_changed
                 || delta.reconnect
@@ -148,6 +149,25 @@ impl Core {
                 {
                     target.cancelled.store(true, Ordering::SeqCst);
                 }
+            }
+            // Match unpair's order: SMS intake holds `sms` and then reads
+            // `sessions`, so cancel and purge before taking `sessions`.
+            if !delta.removed.is_empty() {
+                let removed = {
+                    let scopes = scopes.lock().expect("actions");
+                    delta
+                        .removed
+                        .iter()
+                        .filter_map(|id| scopes.get(id).cloned())
+                        .collect::<Vec<_>>()
+                };
+                let mut sms = sms.lock().expect("SMS");
+                for scope in removed {
+                    scope.cancelled.send_replace(true);
+                }
+                sms.messages
+                    .retain(|(target, _)| !delta.removed.contains(&target.device));
+                sms.bursts.retain(|id, _| !delta.removed.contains(id));
             }
             let mut connections = sessions.lock().expect("sessions");
             let mut scopes = scopes.lock().expect("actions");
