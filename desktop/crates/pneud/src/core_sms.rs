@@ -35,6 +35,9 @@ impl Core {
             .map(|(_, origin)| origin.device.clone())
             .unwrap_or_else(|| self.identity.device_id.clone());
         let operation = ClipboardOperation {
+            sensitive: true,
+            history: None,
+            history_id: None,
             token,
             id: Id::new(crate::random_hex(16))?,
             source: source.clone(),

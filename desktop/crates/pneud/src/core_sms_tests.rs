@@ -42,6 +42,49 @@ fn sms_message(text:&str)->Sms {Sms {
     transfer_id:Id::new(crate::random_hex(16)).unwrap(),sender:"BancoEstado".into(),text:text.into(),received_at:crate::now_ms(),
 }}
 #[tokio::test]
+async fn setup_removal_purges_sms_memory_and_revokes_notification_actions()->Result<()> {
+    let actions=Arc::new(SmsActions::default());
+    let (_dir,core,device)=fixture(actions.clone()).await?;
+    let (tx,mut rx)=mpsc::channel(10);
+    let message=sms_message("OTP 482913");
+    let target=crate::sms::Target{device:device.clone(),id:message.transfer_id.clone()};
+    core.receive_test(&core.store,&device,Message::Sms(message),&mut None,&tx).await?;
+    rx.recv().await;
+    assert_eq!(core.sms.lock().unwrap().messages.len(),1);
+    let copies=actions.clipboard.lock().unwrap().len();
+    let guard=core.pairing_gate.clone().lock_owned().await;
+    let mut delta=crate::store::members::SetupDelta::default();delta.removed=vec![device];
+    core.setup_publish(guard,None,None)(delta);
+    assert!(core.sms.lock().unwrap().messages.is_empty());
+    core.copy_sms(target,true).await;
+    assert_eq!(actions.clipboard.lock().unwrap().len(),copies);
+    core.shutdown_actions().await
+}
+#[tokio::test]
+async fn setup_removal_takes_sms_lock_before_sessions() -> Result<()> {
+    // SMS intake holds `sms` and then reads `sessions`; removal must not wait
+    // for `sms` while holding `sessions`, `action_scope` or `admission`.
+    let actions = Arc::new(SmsActions::default());
+    let (_dir, core, device) = fixture(actions).await?;
+    let scope = core.action_scope.lock().unwrap()[&device].clone();
+    let guard = core.pairing_gate.clone().lock_owned().await;
+    let mut delta = crate::store::members::SetupDelta::default();
+    delta.removed = vec![device.clone()];
+    let publish = core.setup_publish(guard, None, None);
+    let held = core.sms.lock().unwrap();
+    let removal = std::thread::spawn(move || publish(delta));
+    std::thread::sleep(Duration::from_millis(200));
+    let free = core.sessions.try_lock().is_ok()
+        && core.action_scope.try_lock().is_ok()
+        && core.admission.try_lock().is_ok();
+    drop(held);
+    removal.join().expect("setup removal");
+    assert!(free, "setup removal waited for SMS while holding other locks");
+    assert!(*scope.cancelled.borrow());
+    assert!(!core.action_scope.lock().unwrap().contains_key(&device));
+    core.shutdown_actions().await
+}
+#[tokio::test]
 async fn sms_receive_masks_copies_secret_deduplicates_and_never_persists_content()->Result<()> {
     let actions=Arc::new(SmsActions::default());
     let (dir,core,device)=fixture(actions.clone()).await?;
@@ -121,7 +164,9 @@ async fn sms_copy_failure_is_masked_and_pair_off_rejects_without_notice()->Resul
 #[tokio::test]
 async fn sms_mesh_copy_uses_sms_policy_even_when_clipboard_receive_is_off()->Result<()> {
     let actions=Arc::new(SmsActions::default());let (_dir,core,device)=fixture(actions.clone()).await?;
-    let hello=Hello{ sms_activated: None,version:1,device_id:device.clone(),name:"SMS phone".into(),capabilities:vec!["mesh".into(),"sms".into()],role:Some(DeviceRole::Phone),addresses:None,paused:None};
+    let hello=Hello{
+        setup: None,
+ sms_activated: None,version:1,device_id:device.clone(),name:"SMS phone".into(),capabilities:vec!["mesh".into(),pneu_proto::CAP_SMS.into()],role:Some(DeviceRole::Phone),addresses:None,paused:None};
     core.store.remember_peer_hello(hello,Arc::new(AtomicU64::new(1)),1,false).await?;
     core.store.settings_fields(core.identity.device_id.clone(),device.clone(),true).await?;
     core.store.settings_edit(core.identity.device_id.clone(),device.clone(),true,format!("{device}/{}/clipboard",core.identity.device_id),false).await?;
@@ -163,7 +208,9 @@ async fn sms_secret_helper_lives_for_sixty_seconds_and_expires_without_persisten
 #[tokio::test]
 async fn sms_settings_stay_hidden_until_the_phone_has_opted_in_once()->Result<()> {
     let (_dir,core,device)=fixture(Arc::new(SmsActions::default())).await?;
-    let mut hello=Hello{sms_activated:None,version:1,device_id:device.clone(),name:"SMS phone".into(),capabilities:vec!["mesh".into(),"sms".into()],role:Some(DeviceRole::Phone),addresses:None,paused:None};
+    let mut hello=Hello{
+        setup: None,
+sms_activated:None,version:1,device_id:device.clone(),name:"SMS phone".into(),capabilities:vec!["mesh".into(),pneu_proto::CAP_SMS.into()],role:Some(DeviceRole::Phone),addresses:None,paused:None};
     let current=Arc::new(AtomicU64::new(1));
     core.store.remember_peer_hello(hello.clone(),current.clone(),1,false).await?;
     core.store.settings_fields(core.identity.device_id.clone(),device.clone(),true).await?;

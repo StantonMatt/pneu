@@ -109,7 +109,8 @@ class SmsReceiver:BroadcastReceiver() {
 
 /** A connection kept alive only for SMS must not invite ordinary incoming data. */
 internal object SmsReceiveCapabilities {
-    fun forRoute(mobile:Boolean,mobileAllowed:Boolean):List<String> =
-        if(mobile && !mobileAllowed)listOf("mesh","sms")
-        else listOf("files","clipboard_text","clipboard_image","mesh","sms")
+    fun smsOnly(mobile:Boolean,mobileAllowed:Boolean)=mobile && !mobileAllowed
+    fun forRoute(mobile:Boolean,mobileAllowed:Boolean,allowRinging:Boolean=true):List<String> =
+        if(smsOnly(mobile,mobileAllowed))listOf("mesh",CAP_SMS,"setup") + if(allowRinging)listOf(CAP_RING) else emptyList()
+        else phoneComputerCapabilities(allowRinging) + CAP_SMS
 }

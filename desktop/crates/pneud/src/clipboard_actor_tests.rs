@@ -30,6 +30,9 @@ fn offer(token: u64, peers: &[u8]) -> ClipboardOffer {
 fn remote(token: u64, source: u8, hlc: u64, value: &str) -> Operation {
     let content = content(value);
     Operation {
+        sensitive: false,
+        history: None,
+        history_id: None,
         token,
         id: id(token as u8),
         source: id(source),
@@ -49,6 +52,38 @@ fn remote(token: u64, source: u8, hlc: u64, value: &str) -> Operation {
         repair: false,
         observation: None,
     }
+}
+#[test]
+fn capacity_diagnostic_is_content_free_and_reports_the_limit() {
+    let mut state = State::default();
+    for token in 1..=61 {
+        state
+            .queue
+            .push_back(remote(token, 2, token, "private pending clip"));
+    }
+    let operation = remote(62, 3, 62, "private rejected clip");
+    let effects = state.step(Event::Submit(operation));
+    assert!(effects.iter().any(|effect| matches!(
+        effect,
+        Effect::Reply {
+            token: 62,
+            failure: Some(Failure::Storage),
+            ..
+        }
+    )));
+    let (peer, message) = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Diagnostic { device, message } => Some((device, message)),
+            _ => None,
+        })
+        .expect("capacity diagnostic");
+    assert_eq!(peer, &id(3));
+    assert!(message.contains(&format!("transfer={}", id(62))));
+    assert!(
+        message.contains("kind=text phase=actor_capacity pending=61 limit=61 code=StorageFailed")
+    );
+    assert!(!message.contains("private"));
 }
 #[derive(Default)]
 struct Compositor {
@@ -84,12 +119,16 @@ impl Compositor {
     fn effects(&mut self, effects: Vec<Effect>) {
         for effect in effects {
             match effect {
+                Effect::ImageTooLarge { fingerprint, .. } => {
+                    self.state.image_notice_posted(fingerprint)
+                }
+                Effect::RecordHistory { .. } => {}
                 Effect::PairingLink(_) => {}
                 Effect::LoadShare { token, payload } => self.pending.push_back(Event::ShareReady {
                     token,
                     content: match payload.as_ref() {
-                        Payload::Content(content) => Some(content.clone()),
-                        _ => None,
+                        Payload::Content(content) => Ok(content.clone()),
+                        _ => Err(Failure::Clipboard),
                     },
                 }),
                 Effect::Clock { token, floor } => {
@@ -206,7 +245,7 @@ impl Compositor {
                 Effect::CancelRead(token) => {
                     self.read_timeouts.remove(&token);
                 }
-                Effect::Invalidate(_) => {}
+                Effect::Invalidate(_) | Effect::Diagnostic { .. } => {}
             }
         }
     }
@@ -237,8 +276,20 @@ impl Compositor {
         panic!("model did not quiesce");
     }
     fn copy(&mut self, token: u64, value: Option<Content>, recipients: &[u8]) {
+        self.observe(token, value, recipients, true);
+    }
+    fn reoffer(&mut self, token: u64, value: Option<Content>, recipients: &[u8]) {
+        self.observe(token, value, recipients, false);
+    }
+    fn observe(&mut self, token: u64, value: Option<Content>, recipients: &[u8], local: bool) {
         self.os = value.clone();
         self.event(Event::Observe {
+            kind: if local {
+                ObservationKind::Local
+            } else {
+                ObservationKind::Marker
+            },
+            history: None,
             token,
             id: id(token as u8),
             offer: Some(offer(token, recipients)),
@@ -327,14 +378,17 @@ fn delayed_local_read_before_marker_is_restored_after_marker() {
     }
     model.os = Some(content("Y"));
     model.event(Event::Observe {
+        kind: ObservationKind::Local,
+        history: None,
         token: 20,
         id: id(20),
         offer: Some(offer(20, &[2, 3])),
         origin: false,
         clear: false,
     });
-    model.tick();
-    assert_eq!(model.os, Some(content("X")));
+    assert!(!model.state.confirms_install(1));
+    model.os = Some(content("X")); // OS request already submitted before cancellation
+    model.event(Event::Installed(1));
     model.event(Event::Read {
         token: 20,
         content: Some(content("Y")),
@@ -410,6 +464,8 @@ fn explicit_mesh_share_stops_unresolved_install_before_accepting_new_origination
 fn recipient_sets_only_narrow_across_settings_unpair_and_late_connections() {
     let mut model = Compositor::default();
     model.event(Event::Observe {
+        kind: ObservationKind::Local,
+        history: None,
         token: 20,
         id: id(20),
         offer: Some(offer(20, &[2, 3])),
@@ -493,7 +549,7 @@ fn persisted_history_is_bounded_pins_current_and_survives_helper_loss_and_restar
     assert!(restarted.echo(&content("X")));
 }
 #[test]
-fn three_computers_do_not_manufacture_an_origination_or_forward_received_x_over_y() {
+fn three_computers_suppress_echo_delivery_but_preserve_a_new_local_recopy() {
     let mut computers = [
         Compositor::default(),
         Compositor::default(),
@@ -532,7 +588,13 @@ fn three_computers_do_not_manufacture_an_origination_or_forward_received_x_over_
             computers[n].settle();
             computers[n].consistent();
         }
-        assert_eq!(computers[n].state.register, y.key);
+        if n == 2 {
+            assert!(computers[n].state.register > y.key);
+            assert_eq!(computers[n].os, Some(content("X")));
+        } else {
+            assert_eq!(computers[n].state.register, y.key);
+            assert_eq!(computers[n].os, Some(content("Y")));
+        }
         assert_eq!(computers[n].published.len(), usize::from(n == 0));
     }
 }
@@ -543,6 +605,8 @@ fn filtered_and_targetless_local_observations_cancel_slow_preparation_and_fence_
         model.event(Event::Submit(remote(10, 2, 100, "remote")));
         model.os = readable.then(|| content("local"));
         model.event(Event::Observe {
+            kind: ObservationKind::Local,
+            history: None,
             token: 20,
             id: id(20),
             offer: None,
@@ -617,6 +681,8 @@ fn identical_incoming_cannot_skip_an_unfinished_local_restoration() {
         model.tick();
     }
     model.event(Event::Observe {
+        kind: ObservationKind::Local,
+        history: None,
         token: 20,
         id: id(20),
         offer: Some(offer(20, &[2, 3])),
@@ -645,7 +711,7 @@ fn identical_incoming_cannot_skip_an_unfinished_local_restoration() {
     assert_eq!(model.os, Some(content("Y")));
 }
 #[test]
-fn a_manager_echo_cannot_cancel_a_local_read_before_or_after_the_marker() {
+fn a_proven_marker_echo_cannot_cancel_a_local_read_before_or_after_confirmation() {
     for before_marker in [true, false] {
         let mut model = Compositor::default();
         model.event(Event::Submit(remote(10, 2, 100, "received")));
@@ -661,6 +727,8 @@ fn a_manager_echo_cannot_cancel_a_local_read_before_or_after_the_marker() {
         }
         model.os = Some(content("human"));
         model.event(Event::Observe {
+            kind: ObservationKind::Local,
+            history: None,
             token: 20,
             id: id(20),
             offer: Some(offer(20, &[2, 3])),
@@ -672,6 +740,8 @@ fn a_manager_echo_cannot_cancel_a_local_read_before_or_after_the_marker() {
         }
         model.os = Some(content("received"));
         model.event(Event::Observe {
+            kind: ObservationKind::Marker,
+            history: None,
             token: 30,
             id: id(30),
             offer: Some(offer(30, &[2, 3])),
@@ -710,6 +780,8 @@ fn a_canceled_helper_marker_and_its_clear_do_not_steal_a_local_copy() {
     model.copy(20, Some(content("human")), &[2, 3]);
     model.event(Event::Installed(1)); // ordered watcher evidence queued before reaping
     model.event(Event::Observe {
+        kind: ObservationKind::Local,
+        history: None,
         token: 30,
         id: id(30),
         offer: Some(offer(30, &[2, 3])),
@@ -739,6 +811,8 @@ fn unshareable_representation_hashes_suppress_received_original_and_converted_ec
     let before = model.state.register.clone();
     for (token, hash) in [(20, original), (30, converted)] {
         model.event(Event::Observe {
+            kind: ObservationKind::Local,
+            history: None,
             token,
             id: id(token as u8),
             offer: None,
@@ -752,7 +826,7 @@ fn unshareable_representation_hashes_suppress_received_original_and_converted_ec
             debounce: false,
         });
         model.settle();
-        assert_eq!(model.state.register, before);
+        assert!(model.state.register > before);
         assert!(model.published.is_empty());
     }
 }
@@ -766,6 +840,8 @@ fn new_offer_revokes_unflushed_delivery_and_a_late_persist_cannot_republish_it()
     }
     let pending = model.state.persistence.keys().copied().collect::<Vec<_>>();
     model.event(Event::Observe {
+        kind: ObservationKind::Local,
+        history: None,
         token: 20,
         id: id(20),
         offer: Some(offer(20, &[2, 3])),
@@ -849,7 +925,7 @@ fn identical_operations_keep_all_still_served_representations_pinned_across_hist
             model.event(Event::Cancel(n));
             model.settle();
         }
-        model.copy(220, Some(original), &[2, 3]);
+        model.reoffer(220, Some(original), &[2, 3]);
         model.settle();
         assert_eq!(
             model.state.register, winner,
@@ -1074,6 +1150,8 @@ fn randomized_interleavings(mut seed: u64, seconds: u64, case_limit: u64) {
                     let value = format!("human-{token}");
                     model.os = Some(content(&value));
                     let observe = Event::Observe {
+                        kind: ObservationKind::Local,
+                        history: None,
                         token,
                         id: id(token as u8),
                         offer: Some(offer(token, &[2, 3])),
@@ -1112,6 +1190,8 @@ fn randomized_interleavings(mut seed: u64, seconds: u64, case_limit: u64) {
                     token += 1;
                     model.os = Some(value.clone());
                     let observe = Event::Observe {
+                        kind: ObservationKind::Local,
+                        history: None,
                         token,
                         id: id(token as u8),
                         offer: Some(offer(token, &[2, 3])),
@@ -1147,7 +1227,7 @@ fn randomized_interleavings(mut seed: u64, seconds: u64, case_limit: u64) {
                 }
                 21 => Event::ShareReady {
                     token: 1_000_000 + token,
-                    content: Some(content("stale share")),
+                    content: Ok(content("stale share")),
                 },
                 7 => Event::Narrow(id(if seed & 128 == 0 { 2 } else { 3 })),
                 8 => Event::Policy {
@@ -1174,6 +1254,8 @@ fn randomized_interleavings(mut seed: u64, seconds: u64, case_limit: u64) {
                     let local = token;
                     model.os = Some(content(&format!("saturated-{local}")));
                     let observe = Event::Observe {
+                        kind: ObservationKind::Local,
+                        history: None,
                         token: local,
                         id: id(local as u8),
                         offer: Some(offer(local, &[2, 3])),
@@ -1227,6 +1309,8 @@ fn randomized_interleavings(mut seed: u64, seconds: u64, case_limit: u64) {
                     token += 1;
                     model.os = Some(content(&format!("unread-{token}")));
                     Event::Observe {
+                        kind: ObservationKind::Local,
+                        history: None,
                         token,
                         id: id(token as u8),
                         offer: Some(offer(token, &[2, 3])),
@@ -1355,6 +1439,8 @@ fn review_human_read_may_be_delayed_across_arbitrary_other_completions() {
         }
         model.os = Some(content("human"));
         model.event(Event::Observe {
+            kind: ObservationKind::Local,
+            history: None,
             token: 20,
             id: id(20),
             offer: Some(offer(20, &[2, 3])),
@@ -1396,6 +1482,8 @@ fn review_copy_after_stop_requested_but_before_marker_must_be_restored() {
         // Reaping clears the helper's now-current selection.
         model.os = None;
         model.event(Event::Observe {
+            kind: ObservationKind::Local,
+            history: None,
             token: 30,
             id: id(30),
             offer: Some(offer(30, &[3])),
@@ -1453,7 +1541,7 @@ fn review_mixed_local_formats_must_keep_served_received_representation_pinned() 
     let published = model.published.len();
     // The physical mixed selection still serves the original received text.
     // A manager may take only its text representation.
-    model.copy(200, Some(content("received text")), &[2, 3]);
+    model.reoffer(200, Some(content("received text")), &[2, 3]);
     model.settle();
     assert_eq!(
         model.published.len(),
@@ -1542,6 +1630,8 @@ fn local_observations_coalesce_persistence_and_leave_receipt_capacity() {
     let mut state = State::default();
     for token in 1..=256 {
         state.step(Event::Observe {
+            kind: ObservationKind::Local,
+            history: None,
             token,
             id: id(token as u8),
             offer: Some(offer(token, &[2])),
@@ -1599,7 +1689,7 @@ fn binding_reset_keeps_keyed_physical_echo_provenance() {
     model.copy(200, Some(content("1234")), &[3]);
     model.settle();
     assert!(model.published.is_empty());
-    assert_eq!(model.state.register, key);
+    assert!(model.state.register > key);
 }
 #[test]
 fn every_install_terminal_path_retires_legacy_clock_and_ignores_late_results() {
@@ -1694,7 +1784,7 @@ fn mixed_local_restoration_keeps_full_physical_selection_and_received_provenance
         restarted.echo(&content("received text")),
         "physical provenance was evicted from durable history"
     );
-    model.copy(200, Some(content("received text")), &[3]);
+    model.reoffer(200, Some(content("received text")), &[3]);
     model.settle();
     assert_eq!(model.published.len(), published);
     assert_eq!(model.state.register, register);
@@ -1719,6 +1809,8 @@ fn saturated_admitted_receipts_and_local_burst_share_the_pending_cap() {
     assert_eq!(state.persistence.len(), 61);
     for token in 100..=355 {
         state.step(Event::Observe {
+            kind: ObservationKind::Local,
+            history: None,
             token,
             id: id(token as u8),
             offer: Some(offer(token, &[2])),
@@ -1821,7 +1913,7 @@ fn retired_markers_reoffer_received_formats_and_restore_the_register_winner() {
             let winner = model.state.register.clone();
             // The watcher asks the actor before treating a MIME as confirmation.
             assert!(!model.state.confirms_install(retired));
-            model.copy(30, offered, &[2, 3]);
+            model.reoffer(30, offered, &[2, 3]);
             model.settle();
             model.consistent();
             assert_eq!(model.state.register, winner);
@@ -1898,7 +1990,7 @@ fn repair_payload_tracks_local_and_deduplicated_winners_across_all_formats() {
                 operation.hashes = hashes(&older);
                 model.event(Event::Submit(operation));
                 model.settle();
-                model.copy(20, Some(winner.clone()), &[2, 3]);
+                model.reoffer(20, Some(winner.clone()), &[2, 3]);
                 model.settle();
                 let before = model.installed.len();
                 if let Some(duplicate) = duplicate {
@@ -1919,7 +2011,7 @@ fn repair_payload_tracks_local_and_deduplicated_winners_across_all_formats() {
                 let register = model.state.register.clone();
                 let physical_hashes = model.state.current_hashes.clone();
                 let publications = model.published.len();
-                model.copy(40, Some(older.clone()), &[2, 3]);
+                model.reoffer(40, Some(older.clone()), &[2, 3]);
                 model.settle();
                 assert_eq!(model.os, Some(winner.clone()));
                 assert_eq!(model.state.register, register);
@@ -1950,6 +2042,8 @@ fn restart_repairs_only_when_winner_payload_was_captured() {
         model.stopped.clear();
         model.os = Some(content("winner"));
         model.event(Event::Observe {
+            kind: ObservationKind::Initial,
+            history: None,
             token: 30,
             id: id(30),
             offer: None,
@@ -1972,7 +2066,7 @@ fn restart_repairs_only_when_winner_payload_was_captured() {
             captured
         );
         let register = model.state.register.clone();
-        model.copy(50, Some(content("older")), &[2]);
+        model.reoffer(50, Some(content("older")), &[2]);
         model.settle();
         assert_eq!(model.installed.len(), usize::from(captured));
         assert_eq!(
@@ -1996,7 +2090,7 @@ fn repair_rejects_prepared_bytes_that_no_longer_match_the_winner() {
     model.event(Event::Submit(remote(20, 2, 200, "winner")));
     model.settle();
     let register = model.state.register.clone();
-    model.copy(30, Some(content("older")), &[2]);
+    model.reoffer(30, Some(content("older")), &[2]);
     let ticket = model.state.installing.as_ref().unwrap().ticket;
     model
         .pending
@@ -2021,6 +2115,8 @@ fn local_clock_completes_with_all_claims_retained_during_read_or_debounce() {
             ..Default::default()
         };
         model.event(Event::Observe {
+            kind: ObservationKind::Local,
+            history: None,
             token: 1,
             id: id(1),
             offer: Some(offer(1, &[2])),
@@ -2157,6 +2253,8 @@ fn failed_clock_retry_is_retired_by_newer_local_cancellation_and_shutdown() {
 fn lost_reader_completion_has_a_terminal_timer_and_cannot_block_reception() {
     let mut model = Compositor::default();
     model.event(Event::Observe {
+        kind: ObservationKind::Local,
+        history: None,
         token: 10,
         id: id(10),
         offer: Some(offer(10, &[2])),
@@ -2201,6 +2299,8 @@ fn initial_selection_is_manual_only_across_modes_and_watcher_restarts() {
                     m.os = Some(value.clone());
                     // Every watcher generation starts without an automatic offer.
                     m.event(Event::Observe {
+                        kind: ObservationKind::Local,
+                        history: None,
                         token,
                         id: id(token as u8),
                         offer: None,
@@ -2287,6 +2387,8 @@ fn initial_received_echo_restores_payload_without_advancing_or_repairing_registe
             m.event(Event::Mode(ClipboardMode::Automatic));
             m.os = Some(value.clone());
             m.event(Event::Observe {
+                kind: ObservationKind::Initial,
+                history: None,
                 token: 30,
                 id: id(30),
                 offer: None,
@@ -2306,7 +2408,7 @@ fn initial_received_echo_restores_payload_without_advancing_or_repairing_registe
             assert!(m.installed.is_empty());
             assert!(m.replies[&30].0);
             // A stripped-marker manager reoffer is still an echo after capture.
-            m.copy(40, Some(value.clone()), &[2, 3]);
+            m.reoffer(40, Some(value.clone()), &[2, 3]);
             m.settle();
             assert_eq!(m.state.register, Some(register));
             assert!(m.published.is_empty());
@@ -2363,6 +2465,8 @@ fn initial_older_echo_can_recover_the_current_winner_payload_on_next_observation
     };
     m.os = Some(content("older"));
     m.event(Event::Observe {
+        kind: ObservationKind::Initial,
+        history: None,
         token: 10,
         id: id(10),
         offer: None,
@@ -2380,7 +2484,7 @@ fn initial_older_echo_can_recover_the_current_winner_payload_on_next_observation
         m.state.current.as_ref().unwrap().key,
         Some(register.clone())
     );
-    m.copy(20, Some(content("winner")), &[2, 3, 4]);
+    m.reoffer(20, Some(content("winner")), &[2, 3, 4]);
     m.settle();
     assert_eq!(m.state.register, Some(register.clone()));
     assert_eq!(m.state.current.as_ref().unwrap().key, Some(register));
@@ -2439,6 +2543,8 @@ fn initial_mixed_echo_keeps_each_representations_received_source() {
     };
     m.os = Some(value.clone());
     m.event(Event::Observe {
+        kind: ObservationKind::Initial,
+        history: None,
         token: 10,
         id: id(10),
         offer: None,
@@ -2481,6 +2587,8 @@ fn initial_read_timeout_recovers_on_next_watcher_snapshot_without_publication() 
     let mut m = Compositor::default();
     m.event(Event::Mode(ClipboardMode::Off));
     m.event(Event::Observe {
+        kind: ObservationKind::Local,
+        history: None,
         token: 10,
         id: id(10),
         offer: None,
@@ -2494,6 +2602,8 @@ fn initial_read_timeout_recovers_on_next_watcher_snapshot_without_publication() 
     assert!(m.published.is_empty());
     m.os = Some(content("recovered"));
     m.event(Event::Observe {
+        kind: ObservationKind::Local,
+        history: None,
         token: 20,
         id: id(20),
         offer: None,
@@ -2531,6 +2641,8 @@ fn clipboard_mode_matrix_preserves_ordering_and_received_provenance() {
         m.event(Event::Mode(mode));
         m.os = Some(content("human"));
         m.event(Event::Observe {
+            kind: ObservationKind::Local,
+            history: None,
             token: 1,
             id: id(1),
             offer: Some(offer(1, &[2, 3])),
@@ -2605,6 +2717,8 @@ fn changing_clipboard_mode_cannot_republish_pending_or_late_manual_content() {
     m.event(Event::Mode(ClipboardMode::Manual));
     m.os = Some(content("human"));
     m.event(Event::Observe {
+        kind: ObservationKind::Local,
+        history: None,
         token: 1,
         id: id(1),
         offer: Some(offer(1, &[2])),
@@ -2640,6 +2754,8 @@ fn pairing_link_hint_is_local_current_and_does_not_change_sharing() {
         let mut state = State::default();
         state.step(Event::Mode(mode));
         state.step(Event::Observe {
+            kind: ObservationKind::Local,
+            history: None,
             token: 1,
             id: id(1),
             offer: Some(offer(1, &[2])),
@@ -2665,6 +2781,8 @@ fn pairing_link_hint_is_local_current_and_does_not_change_sharing() {
         assert_eq!(local.content, Some(link));
         assert_eq!(local.offer.is_some(), mode == ClipboardMode::Automatic);
         let effects = state.step(Event::Observe {
+            kind: ObservationKind::Local,
+            history: None,
             token: 2,
             id: id(2),
             offer: None,
@@ -2727,7 +2845,7 @@ fn manual_queued_share_keeps_captured_identity_through_clock_and_incoming() {
     for token in [20, 21] {
         model.event(Event::ShareReady {
             token,
-            content: Some(content("human")),
+            content: Ok(content("human")),
         });
     }
     model.event(Event::Submit(remote(30, 2, model.clock + 10, "remote")));
@@ -2752,7 +2870,7 @@ fn manual_clocking_share_is_cancelled_by_new_physical_selection() {
     });
     model.event(Event::ShareReady {
         token: 20,
-        content: Some(content("first")),
+        content: Ok(content("first")),
     });
     model.copy(30, Some(content("second")), &[2]);
     model.settle();
@@ -2859,7 +2977,7 @@ fn manual_changed_image_bytes_are_rejected_before_clocking() {
     });
     model.event(Event::ShareReady {
         token: 20,
-        content: Some(Content::Image(vec![4, 5, 6])),
+        content: Ok(Content::Image(vec![4, 5, 6])),
     });
     model.settle();
     assert_eq!(model.state.register, register);
@@ -2873,6 +2991,8 @@ fn marker_read_observation_keeps_recipients_frozen_across_policy_expansion() {
     // The macOS watcher must capture this before its marker subprocess, exactly
     // as Wayland captures policy before reading an offered secret-hint marker.
     model.event(Event::Observe {
+        kind: ObservationKind::Local,
+        history: None,
         token: 20,
         id: id(20),
         offer: Some(offer(20, &[2])),
@@ -2897,12 +3017,14 @@ fn marker_read_observation_keeps_recipients_frozen_across_policy_expansion() {
 }
 
 #[test]
-fn discarded_reader_then_manager_echo_releases_incoming_install_without_read_timeout() {
+fn fresh_recopy_retires_the_previous_reader_without_waiting_for_its_timeout() {
     let mut model = Compositor::default();
     model.event(Event::Submit(remote(10, 2, 100, "received")));
     model.settle();
     for token in [20, 30] {
         model.event(Event::Observe {
+            kind: ObservationKind::Local,
+            history: None,
             token,
             id: id(token as u8),
             offer: Some(offer(token, &[2, 3])),
@@ -2910,9 +3032,9 @@ fn discarded_reader_then_manager_echo_releases_incoming_install_without_read_tim
             clear: false,
         });
     }
-    assert_eq!(model.state.held_observations.len(), 1);
-    // Reaping reader 20 must also retire its held actor observation. Completing
-    // only the manager echo at 30 would retain 20 until the six-second timeout.
+    assert!(model.state.held_observations.is_empty());
+    // The fresh selection already canceled reader 20; its eventual retirement
+    // is harmless and cannot hold incoming work until the six-second timeout.
     model.event(Event::AbandonRead(20));
     model.event(Event::Read {
         token: 30,
@@ -2936,12 +3058,16 @@ fn confirmed_marker_retires_provisional_observation_without_a_local_clock() {
     // including on restart. Initial marker reads carry no recipients.
     for initial in [false, true] {
         let mut model = Compositor::default();
-        model.event(Event::Submit(remote(10, 2, 100, "received")));
+        let mut operation = remote(10, 2, 100, "received");
+        operation.sensitive = true;
+        model.event(Event::Submit(operation));
         while !matches!(model.pending.front(), Some(Event::Installed(_))) {
             assert!(model.tick());
         }
         let ticket = model.state.installing.as_ref().unwrap().ticket;
         model.event(Event::Observe {
+            kind: ObservationKind::Marker,
+            history: None,
             token: 20,
             id: id(20),
             offer: (!initial).then(|| offer(20, &[2, 3])),
@@ -2957,6 +3083,562 @@ fn confirmed_marker_retires_provisional_observation_without_a_local_clock() {
         assert_eq!(model.state.register.as_ref().unwrap().hlc, 100);
         assert!(model.published.is_empty());
         model.consistent();
+    }
+}
+
+#[tokio::test]
+async fn history_capture_follows_echo_classification_and_only_records_once() -> anyhow::Result<()> {
+    let dir = crate::test_support::scratch()?;
+    let store = crate::store::Store::open(&dir.path().join("state.sqlite3"))?;
+    store.history_configure(true, true).await?;
+    let mut model = Compositor::default();
+    model.event(Event::Submit(remote(10, 2, 100, "received")));
+    model.settle();
+    for (token, text, expected) in [(20, "received", false), (30, "new human copy", true)] {
+        model.state.step(Event::Observe {
+            kind: ObservationKind::Local,
+            token,
+            id: id(token as u8),
+            offer: None,
+            origin: false,
+            clear: false,
+            history: store.history_capture(),
+        });
+        let effects = model.state.step(Event::Read {
+            token,
+            content: Some(content(text)),
+            fingerprints: vec![],
+            debounce: true,
+        });
+        assert_eq!(
+            effects.iter().any(|e| matches!(e,
+            Effect::RecordHistory { content: Content::Text(t), .. } if t == text)),
+            expected
+        );
+        assert!(
+            !model
+                .state
+                .step(Event::Debounce(token))
+                .iter()
+                .any(|e| matches!(e, Effect::RecordHistory { .. }))
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn history_reversed_read_completions_keep_copy_order_after_restart() -> anyhow::Result<()> {
+    let dir = crate::test_support::scratch()?;
+    let path = dir.path().join("state.sqlite3");
+    let store = crate::store::Store::open(&path)?;
+    store.history_configure(true, true).await?;
+    let mut model = Compositor::default();
+    model.event(Event::Submit(remote(10, 2, 100, "received")));
+    model.settle();
+    for token in [20, 30] {
+        model.state.step(Event::Observe {
+            kind: ObservationKind::Local,
+            token,
+            id: id(token as u8),
+            offer: None,
+            origin: false,
+            clear: false,
+            history: store.history_capture(),
+        });
+    }
+    // B finishes first; A finishes while B is still in its debounce window.
+    for (token, text) in [(30, "B"), (20, "A")] {
+        let effects = model.state.step(Event::Read {
+            token,
+            content: Some(content(text)),
+            fingerprints: vec![],
+            debounce: true,
+        });
+        let (content, capture) = effects
+            .into_iter()
+            .find_map(|effect| match effect {
+                Effect::RecordHistory {
+                    content: Content::Text(text),
+                    capture,
+                } => Some((text, capture)),
+                _ => None,
+            })
+            .expect("history effect for each human copy");
+        store
+            .history_record(crate::actions::ClipboardInput::Text(content), None, capture)
+            .await?;
+    }
+    assert_eq!(
+        store
+            .history_items()
+            .iter()
+            .map(|item| item.title.as_str())
+            .collect::<Vec<_>>(),
+        ["B", "A"]
+    );
+    store.drain().await;
+    drop(store);
+    let store = crate::store::Store::open(&path)?;
+    store.history_configure(true, true).await?;
+    assert_eq!(
+        store
+            .history_items()
+            .iter()
+            .map(|item| item.title.as_str())
+            .collect::<Vec<_>>(),
+        ["B", "A"]
+    );
+    // The first copy after restart must also sort above the persisted sequence.
+    store
+        .history_record(
+            crate::actions::ClipboardInput::Text("C".into()),
+            None,
+            store.history_capture().unwrap(),
+        )
+        .await?;
+    assert_eq!(store.history_items()[0].title, "C");
+    Ok(())
+}
+
+fn oversized_read(
+    state: &mut State,
+    token: u64,
+    fingerprint: u8,
+    offer: Option<ClipboardOffer>,
+    origin: bool,
+) -> Vec<Effect> {
+    state.step(Event::Observe {
+        kind: ObservationKind::Local,
+        token,
+        id: id(token as u8),
+        offer,
+        origin,
+        clear: false,
+        history: None,
+    });
+    state.step(Event::ImageTooLarge {
+        token,
+        fingerprint: [fingerprint; 32],
+    });
+    state.step(Event::Read {
+        token,
+        content: None,
+        fingerprints: Vec::new(),
+        debounce: false,
+    })
+}
+#[test]
+fn oversized_notice_requires_automatic_image_recipient_and_deduplicates_last_image() {
+    for mode in [
+        ClipboardMode::Off,
+        ClipboardMode::Manual,
+        ClipboardMode::Automatic,
+    ] {
+        for recipients in [false, true] {
+            for images in [false, true] {
+                for origin in [false, true] {
+                    let mut state = State::default();
+                    state.step(Event::Mode(mode));
+                    let mut target = offer(10, if recipients { &[2] } else { &[] });
+                    for r in &mut target.recipients {
+                        r.image = images;
+                    }
+                    let effects = oversized_read(&mut state, 10, 1, Some(target), origin);
+                    assert_eq!(
+                        effects
+                            .iter()
+                            .any(|e| matches!(e, Effect::ImageTooLarge { .. })),
+                        mode == ClipboardMode::Automatic && recipients && images && !origin
+                    );
+                }
+            }
+        }
+    }
+    let mut state = State::default();
+    state.step(Event::Mode(ClipboardMode::Automatic));
+    for (token, fingerprint, expected) in
+        [(10, 1, true), (20, 1, false), (30, 2, true), (40, 2, false)]
+    {
+        let effects = oversized_read(
+            &mut state,
+            token,
+            fingerprint,
+            Some(offer(token, &[2])),
+            false,
+        );
+        assert_eq!(
+            effects
+                .iter()
+                .any(|e| matches!(e, Effect::ImageTooLarge { .. })),
+            expected
+        );
+        if expected {
+            state.image_notice_posted([fingerprint; 32]);
+        }
+        assert!(
+            !effects
+                .iter()
+                .any(|e| matches!(e, Effect::RecordHistory { .. }))
+        );
+    }
+    // A recipient revoked at delivery does not consume the deduplication key.
+    let mut state = State::default();
+    state.step(Event::Mode(ClipboardMode::Automatic));
+    for token in [10, 20] {
+        assert!(
+            oversized_read(&mut state, token, 1, Some(offer(token, &[2])), false)
+                .iter()
+                .any(|e| matches!(e, Effect::ImageTooLarge { .. }))
+        );
+    }
+    // A history-only observation never emits or consumes the once-per-image notice.
+    let mut state = State::default();
+    state.step(Event::Mode(ClipboardMode::Automatic));
+    assert!(
+        !oversized_read(&mut state, 10, 1, None, false)
+            .iter()
+            .any(|e| matches!(e, Effect::ImageTooLarge { .. }))
+    );
+    assert!(
+        oversized_read(&mut state, 20, 1, Some(offer(20, &[2])), false)
+            .iter()
+            .any(|e| matches!(e, Effect::ImageTooLarge { .. }))
+    );
+}
+#[test]
+fn manual_oversized_share_reports_too_large_each_attempt_and_new_copy_clears_it() {
+    let mut state = State::default();
+    state.step(Event::Mode(ClipboardMode::Manual));
+    assert!(
+        !oversized_read(&mut state, 10, 1, Some(offer(10, &[2])), false)
+            .iter()
+            .any(|e| matches!(e, Effect::ImageTooLarge { .. }))
+    );
+    for token in [20, 30] {
+        assert!(
+            state
+                .step(Event::Share {
+                    token,
+                    id: id(token as u8),
+                    source: id(1),
+                    offer: offer(token, &[2])
+                })
+                .iter()
+                .any(|e| matches!(
+                    e,
+                    Effect::Reply {
+                        failure: Some(Failure::TooLarge),
+                        ..
+                    }
+                ))
+        );
+    }
+    state.step(Event::Observe {
+        kind: ObservationKind::Local,
+        token: 40,
+        id: id(40),
+        offer: None,
+        origin: false,
+        clear: true,
+        history: None,
+    });
+    assert!(!state.os_image_too_large);
+}
+
+#[test]
+fn manual_mixed_oversized_image_offer_shares_eligible_text() {
+    for (text, image) in [(true, false), (true, true), (false, true)] {
+        let mut model = Compositor::default();
+        model.event(Event::Mode(ClipboardMode::Manual));
+        model.event(Event::Observe {
+            kind: ObservationKind::Local,
+            token: 10,
+            id: id(10),
+            offer: None,
+            origin: false,
+            clear: false,
+            history: None,
+        });
+        model.event(Event::ImageTooLarge {
+            token: 10,
+            fingerprint: [1; 32],
+        });
+        // The adapter retains valid text while omitting the oversized image.
+        model.event(Event::Read {
+            token: 10,
+            content: Some(content("valid text")),
+            fingerprints: Vec::new(),
+            debounce: false,
+        });
+        model.settle();
+        let mut target = offer(20, &[2]);
+        target.recipients[0].text = text;
+        target.recipients[0].image = image;
+        model.event(Event::Share {
+            token: 20,
+            id: id(20),
+            source: id(1),
+            offer: target,
+        });
+        model.settle();
+        if text {
+            assert_eq!(model.replies[&20].1, None, "include images: {image}");
+            assert_eq!(model.published.len(), 1);
+            assert_eq!(model.published[0].content, Some(content("valid text")));
+            let recipients = &model.published[0].offer.as_ref().unwrap().recipients;
+            assert_eq!(recipients.len(), 1);
+            assert!(recipients[0].text);
+            assert!(!recipients[0].image);
+        } else {
+            assert_eq!(model.replies[&20].1, Some(Failure::TooLarge));
+            assert!(model.published.is_empty());
+        }
+    }
+}
+
+#[test]
+fn manual_share_load_failure_keeps_too_large_reason() {
+    let mut model = Compositor::default();
+    model.copy(10, Some(content("human")), &[2]);
+    model.settle();
+    model.event(Event::Mode(ClipboardMode::Manual));
+    model.state.step(Event::Share {
+        token: 20,
+        id: id(20),
+        source: id(1),
+        offer: offer(20, &[2]),
+    });
+    let effects = model.state.step(Event::ShareReady {
+        token: 20,
+        content: Err(Failure::TooLarge),
+    });
+    assert!(effects.iter().any(|e| matches!(
+        e,
+        Effect::Reply {
+            token: 20,
+            failure: Some(Failure::TooLarge),
+            ..
+        }
+    )));
+}
+
+#[test]
+fn recopy_of_received_content_keeps_the_human_selection_and_fences_delayed_remote() {
+    for value in repair_formats("older remote") {
+        let mut m = Compositor::default();
+        let mut older = remote(10, 2, 100, "older remote");
+        older.content = Some(value.clone());
+        older.hashes = hashes(&value);
+        m.event(Event::Submit(older));
+        m.settle();
+        m.event(Event::Submit(remote(20, 3, 200, "newer remote")));
+        m.settle();
+        let installs = m.installed.len();
+        m.clock = 300;
+        m.copy(30, Some(value.clone()), &[2, 3]);
+        m.settle();
+        assert_eq!(
+            m.os,
+            Some(value.clone()),
+            "a fresh re-copy was repaired away"
+        );
+        assert_eq!(m.installed.len(), installs, "re-copy must not write the OS");
+        assert!(
+            m.published.is_empty(),
+            "received bytes must not auto-forward"
+        );
+        assert!(m.state.register.as_ref().unwrap().hlc > 300);
+        m.event(Event::Submit(remote(40, 3, 250, "delayed old remote")));
+        m.settle();
+        assert_eq!(m.os, Some(value));
+        assert_eq!(m.installed.len(), installs);
+    }
+}
+
+#[test]
+fn fresh_local_metadata_stops_every_pending_install_before_read_or_debounce() {
+    for boundary in 0..3 {
+        let mut m = Compositor::default();
+        m.event(Event::Submit(remote(10, 2, 100, "pending remote")));
+        for _ in 0..boundary {
+            assert!(m.tick());
+        }
+        let ticket = m.state.installing.as_ref().unwrap().ticket;
+        m.os = Some(content("fresh human copy"));
+        m.event(Event::Observe {
+            kind: ObservationKind::Local,
+            history: None,
+            token: 20,
+            id: id(20),
+            offer: Some(offer(20, &[2])),
+            origin: false,
+            clear: false,
+        });
+        assert!(m.stopped.contains(&ticket), "phase boundary {boundary}");
+        assert!(!m.state.confirms_install(ticket));
+        // No provider result is needed to revoke permission for the OS write.
+        m.settle();
+        assert_eq!(m.os, Some(content("fresh human copy")));
+        m.event(Event::Read {
+            token: 20,
+            content: Some(content("fresh human copy")),
+            fingerprints: vec![],
+            debounce: false,
+        });
+        m.settle();
+        assert_eq!(m.os, Some(content("fresh human copy")));
+        assert_eq!(m.published.len(), 1);
+    }
+}
+
+#[test]
+fn recopy_cancels_a_pending_repair_of_an_older_remote_selection() {
+    for boundary in 0..3 {
+        let mut m = Compositor::default();
+        m.event(Event::Submit(remote(10, 2, 100, "older")));
+        m.settle();
+        m.event(Event::Submit(remote(20, 3, 200, "previous winner")));
+        m.settle();
+        m.reoffer(30, Some(content("older")), &[2, 3]);
+        assert!(m.state.installing.as_ref().unwrap().operation.repair);
+        for _ in 0..boundary {
+            assert!(m.tick());
+        }
+        m.copy(40, Some(content("older")), &[2, 3]);
+        m.settle();
+        assert_eq!(m.os, Some(content("older")), "repair boundary {boundary}");
+        assert!(m.state.register.as_ref().unwrap().hlc > 200);
+        assert!(m.published.is_empty());
+        assert!(m.state.idle());
+    }
+}
+
+#[tokio::test]
+async fn known_human_recopy_supersedes_an_older_local_read_debounce_or_clock_even_if_unreadable()
+-> anyhow::Result<()> {
+    let dir = crate::test_support::scratch()?;
+    let store = crate::store::Store::open(&dir.path().join("state.sqlite3"))?;
+    store.history_configure(true, true).await?;
+    for history in [false, true] {
+        for phase in 0..3 {
+            for readable in [false, true] {
+                let mut m = Compositor::default();
+                m.event(Event::Submit(remote(10, 2, 100, "known received")));
+                m.settle();
+                m.os = Some(content("older human copy"));
+                m.event(Event::Observe {
+                    kind: ObservationKind::Local,
+                    history: history.then(|| store.history_capture()).flatten(),
+                    token: 20,
+                    id: id(20),
+                    offer: Some(offer(20, &[2, 3])),
+                    origin: false,
+                    clear: false,
+                });
+                if phase > 0 {
+                    m.event(Event::Read {
+                        token: 20,
+                        content: m.os.clone(),
+                        fingerprints: vec![],
+                        debounce: phase == 1,
+                    });
+                }
+                m.os = Some(content("known received"));
+                m.event(Event::Observe {
+                    kind: ObservationKind::Local,
+                    history: history.then(|| store.history_capture()).flatten(),
+                    token: 30,
+                    id: id(30),
+                    offer: Some(offer(30, &[2, 3])),
+                    origin: false,
+                    clear: false,
+                });
+                if !history {
+                    assert!(m.read_timeouts.iter().all(|token| *token != 20));
+                }
+                assert!(
+                    !m.state.held_selection(),
+                    "history-only reads blocked the fresh selection"
+                );
+                if readable {
+                    m.event(Event::Read {
+                        token: 30,
+                        content: m.os.clone(),
+                        fingerprints: vec![],
+                        debounce: false,
+                    });
+                } else {
+                    m.event(Event::ReadTimeout(30));
+                }
+                // A provider or Store job can still deliver its retired completion.
+                m.event(Event::Read {
+                    token: 20,
+                    content: Some(content("older human copy")),
+                    fingerprints: vec![],
+                    debounce: false,
+                });
+                m.settle();
+                assert_eq!(
+                    m.os,
+                    Some(content("known received")),
+                    "phase {phase}, readable {readable}"
+                );
+                assert!(m.published.is_empty());
+                assert!(m.state.idle());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_fresh_local_selection_retires_queued_receives_before_they_can_get_a_new_clock() {
+    for legacy in [false, true] {
+        for readable in [false, true] {
+            let mut m = Compositor::default();
+            m.event(Event::Submit(remote(10, 2, 100, "current")));
+            m.settle();
+            let installs = m.installed.len();
+            m.event(Event::Observe {
+                kind: ObservationKind::Local,
+                history: None,
+                token: 20,
+                id: id(20),
+                offer: Some(offer(20, &[2])),
+                origin: false,
+                clear: false,
+            });
+            let mut queued = remote(25, 3, 200, "old queued remote");
+            queued.legacy = legacy;
+            if legacy {
+                queued.key = None;
+            }
+            m.event(Event::Submit(queued));
+            assert!(m.state.queue.iter().any(|o| o.received));
+            m.clock = 500;
+            m.os = Some(content("fresh human selection"));
+            m.event(Event::Observe {
+                kind: ObservationKind::Local,
+                history: None,
+                token: 30,
+                id: id(30),
+                offer: Some(offer(30, &[2])),
+                origin: false,
+                clear: false,
+            });
+            assert!(!m.state.queue.iter().any(|o| o.received));
+            m.event(Event::Read {
+                token: 30,
+                content: readable.then(|| content("fresh human selection")),
+                fingerprints: vec![],
+                debounce: false,
+            });
+            m.settle();
+            assert_eq!(m.os, Some(content("fresh human selection")));
+            assert_eq!(m.installed.len(), installs);
+            assert_eq!(m.replies[&25], (true, None));
+            assert!(m.state.register.as_ref().unwrap().hlc > 500);
+        }
     }
 }
 
@@ -3021,6 +3703,9 @@ fn sms_timer_clear_does_not_become_a_new_human_clipboard_change() {
     state.os_current = true;
     state.step(Event::SecretClearing(7));
     state.step(Event::Observe {
+        kind: ObservationKind::Local,
+        history: None,
+
         token: 2,
         id: id(2),
         offer: None,
@@ -3075,4 +3760,38 @@ fn secret_manager_echo_is_removed_from_retained_mixed_payload_and_manual_recipie
             .iter()
             .all(|r| !r.text && r.image)
     );
+}
+
+#[tokio::test]
+async fn secret_manager_mixed_echo_never_records_secret_text_in_history() -> anyhow::Result<()> {
+    let dir = crate::test_support::scratch()?;
+    let store = crate::store::Store::open(&dir.path().join("state.sqlite3"))?;
+    store.history_configure(true, true).await?;
+    let mut state = State::default();
+    let hash = state.hashes(&content("482913"))[0];
+    state.secret_hashes.push_back(hash);
+    state.step(Event::Observe {
+        kind: ObservationKind::Local,
+        token: 1,
+        id: id(1),
+        offer: None,
+        origin: false,
+        clear: false,
+        history: store.history_capture(),
+    });
+    let effects = state.step(Event::Read {
+        token: 1,
+        content: Some(Content::Formats("482913".into(), b"human image".to_vec())),
+        fingerprints: vec![],
+        debounce: false,
+    });
+    let captured: Vec<_> = effects
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::RecordHistory { content, .. } => Some(content),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(captured, vec![&Content::Image(b"human image".to_vec())]);
+    Ok(())
 }

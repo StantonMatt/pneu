@@ -167,6 +167,7 @@ async fn pair_settings_receipts_are_bounded_indexed_and_share_content_namespace(
     s.settings_merge(local.clone(), peer.clone(), false, first.clone())
         .await?;
     let text = Clipboard {
+        sensitive: false,
         transfer_id: first.transfer_id.clone(),
         text: "collision".into(),
         hlc: None,
@@ -689,6 +690,7 @@ async fn lifecycle_and_capability_transitions_cannot_resurrect_dropped_text() ->
                 s.settings_edit(local.clone(), peer.clone(), false, key.clone(), false)
                     .await?;
                 let mut hello = pneu_proto::Hello {
+                    setup: None,
                     sms_activated: None,
                     version: 1,
                     device_id: peer.clone(),
@@ -762,11 +764,13 @@ async fn retired_outbox_failure_does_not_block_local_or_remote_settings() -> Res
 async fn sms_register_is_negotiated_and_downgrade_never_sends_it_to_legacy() -> Result<()> {
     let (_dir, s, local, peer) = pair().await?;
     let mut hello = pneu_proto::Hello {
+        setup: None,
+
         sms_activated: None,
         version: 1,
         device_id: peer.clone(),
         name: "SMS phone".into(),
-        capabilities: vec!["mesh".into(), "sms".into()],
+        capabilities: vec!["mesh".into(), pneu_proto::CAP_SMS.into()],
         paused: None,
         role: Some(pneu_proto::DeviceRole::Phone),
         addresses: None,
@@ -784,7 +788,9 @@ async fn sms_register_is_negotiated_and_downgrade_never_sends_it_to_legacy() -> 
         .settings_outgoing(local.clone(), peer.clone(), true)
         .await?;
     assert_eq!(snapshot.settings.len(), 4);
-    hello.capabilities.retain(|c| c != "sms");
+    hello.capabilities.retain(|c| c != pneu_proto::CAP_SMS);
+    // Unversioned SMS peers use 0x22, now reserved for installed MEMBERS peers.
+    hello.capabilities.push("sms".into());
     s.remember_peer_hello(hello.clone(), current.clone(), 1, false)
         .await?;
     let legacy = s
@@ -797,7 +803,7 @@ async fn sms_register_is_negotiated_and_downgrade_never_sends_it_to_legacy() -> 
             .await
             .is_err()
     );
-    hello.capabilities.push("sms".into());
+    hello.capabilities.push(pneu_proto::CAP_SMS.into());
     s.remember_peer_hello(hello, current, 1, false).await?;
     let upgraded = s.settings_outgoing(local, peer, true).await?;
     assert_eq!(upgraded.settings.len(), 4);
