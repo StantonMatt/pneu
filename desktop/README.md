@@ -120,6 +120,21 @@ Turn on **SMS messages** under Android Settings → Send automatically and allow
 
 SMS notices always show, even when **Show notifications** for received files is off. Detected one-time codes are masked; **Copy codes to clipboard** (on by default) copies only the code. **Copy Code** and **Copy Text** retry explicitly. Secret copies set the platform's history exclusion markers, are never forwarded by Pneu, and clear after 60 seconds only while the same copy still owns the clipboard. On macOS this is best-effort: a change-count re-check immediately precedes clearing, but AppKit cannot make those two operations atomic. A newer clipboard change wins over an arriving code. Automatic copy skips locked sessions. Linux queries logind, then the session screensaver; macOS checks the console lock property and Windows checks the input desktop. If a lock query is unavailable, the approved fallback permits copying. Clipboard managers must honor the platform markers to exclude history.
 
+### Codes for local agents
+
+`agent_sms_codes` (off by default; there is no UI toggle) lets scripts and sign-in agents read detected codes with `pneud sms-code`, even while the screen is locked and regardless of **Copy codes to clipboard**. Turn it on with `pneud set agent_sms_codes true` (or edit `config.toml` and run `pneud reload`); `pneud set KEY VALUE` changes any setting `set_setting` accepts. Only codes that arrive while the setting is on are kept, only from phones allowed to send SMS to this computer, in memory only, for two minutes after they reach this computer. Unpairing, removing a device in setup or turning the setting off drops them.
+
+```sh
+pneud sms-code --since "$(python3 -c 'import time;print(int(time.time()*1000))')" --wait 120 --sender Google --json
+```
+
+- `--since UNIX_MS` (required): only codes that reached this computer at or after this time, by this computer's clock.
+- `--wait SECS`: how long to wait for one (default 120, at most 300, `0` doesn't wait). It returns as soon as a match arrives.
+- `--sender TEXT`: case-insensitive substring of the SMS sender.
+- `--json`: print `{"code":…,"sender":…,"received_at":…,"count":…}`, where `count` is the number of distinct matching codes; otherwise only the code is printed.
+
+The newest matching code wins and reading doesn't consume it. Exit codes: `0` found, `2` bad flags, `3` setting off (also if it's turned off while waiting), `4` timed out, `5` pneud not running, `1` other errors. While it's on, any process running as this user can read codes received in the last two minutes.
+
 ## UI API
 
 Construct `Arc<Core>` with `Paths`, `Config`, and `Arc<dyn PcActions>`, then call

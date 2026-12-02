@@ -148,6 +148,20 @@ async fn async_main(args: Vec<String>) -> Result<()> {
             .await?;
             Ok(())
         }
+        Some("set") => {
+            ipc::request(&paths.socket, ipc::set_command(&args[1..])?).await?;
+            Ok(())
+        }
+        Some("sms-code") => {
+            let code = ipc::sms_code_cli(
+                &paths.socket,
+                &args[1..],
+                &mut std::io::stdout().lock(),
+                &mut std::io::stderr().lock(),
+            )
+            .await;
+            std::process::exit(code)
+        }
         Some("reload") => {
             let config = Config::load(&paths.config)?;
             ipc::request(&paths.socket, Command::Config { config }).await?;
@@ -176,8 +190,9 @@ async fn async_main(args: Vec<String>) -> Result<()> {
         }
         Some("--help" | "help") => {
             println!(
-                "pneud [send [--to DEVICE] FILE...|run|window|pair|join (stdin)|join-confirm ATTEMPT|join-status ATTEMPT|join-cancel ATTEMPT|close-pairing|status|reload|unpair DEVICE|clipboard DEVICE TEXT|discard-clipboard DEVICE]"
+                "pneud [send [--to DEVICE] FILE...|run|window|pair|join (stdin)|join-confirm ATTEMPT|join-status ATTEMPT|join-cancel ATTEMPT|close-pairing|status|reload|set KEY VALUE|unpair DEVICE|clipboard DEVICE TEXT|discard-clipboard DEVICE]"
             );
+            println!("{}", ipc::SMS_CODE_USAGE);
             #[cfg(target_os = "macos")]
             println!("pneud login-item register|unregister|status (from Pneu.app)");
             Ok(())

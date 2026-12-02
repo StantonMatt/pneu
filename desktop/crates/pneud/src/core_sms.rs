@@ -144,6 +144,9 @@ impl Core {
             return Ok(());
         }
         let code = sms::detect(&message.text);
+        if let Some(code) = &code {
+            self.record_agent_code(store, scope, &origin, device, code, &message.sender);
+        }
         let mut copied = false;
         let mut failed = false;
         if let Some(code) = &code {
@@ -253,6 +256,92 @@ impl Core {
         }))
         .await?;
         Ok(())
+    }
+    /// Keep a detected code for `pneud sms-code`, independent of screen lock,
+    /// clipboard and notification settings. RAM only; purged with SMS memory.
+    fn record_agent_code(
+        &self,
+        store: &Store,
+        scope: &ActionScope,
+        origin: &ActionOrigin,
+        device: &Id,
+        code: &sms::Code,
+        sender: &str,
+    ) {
+        if !self.pair_allows(device, device, &self.identity.device_id, "sms") {
+            return;
+        }
+        {
+            let mut state = self.sms.lock().expect("SMS");
+            // Unpair, setup removal and turning the setting off purge under
+            // this same mutex, after cancelling the scope or publishing config.
+            if !scope.allows(origin)
+                || !self.connection_current(store, device)
+                || !self.config.borrow().agent_sms_codes
+            {
+                return;
+            }
+            state.record_agent_code(sms::AgentCode {
+                device: device.clone(),
+                code: code.digits.clone(),
+                sender: sender.to_owned(),
+                arrived_at: crate::now_ms(),
+            });
+        }
+        self.agent_waiters.arrived.notify_waiters();
+        let state = Arc::downgrade(&self.sms);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(sms::AGENT_CODE_TTL_MS + 1_000)).await;
+            if let Some(state) = state.upgrade() {
+                state.lock().expect("SMS").prune_agent_codes(crate::now_ms());
+            }
+        });
+    }
+    /// `pneud sms-code`: the newest code that reached this daemon at or after
+    /// `since`, waiting up to `wait` for one. Holds no lock while waiting.
+    pub async fn agent_sms_code(
+        &self,
+        since: u64,
+        wait: Duration,
+        sender: Option<String>,
+    ) -> Result<sms::AgentCodeReply> {
+        // Take a waiter slot only once this request actually has to wait.
+        let mut slot = None;
+        let deadline = tokio::time::Instant::now() + wait;
+        let mut config = self.config.subscribe();
+        loop {
+            let arrived = self.agent_waiters.arrived.notified();
+            tokio::pin!(arrived);
+            arrived.as_mut().enable();
+            let enabled = config.borrow_and_update().agent_sms_codes;
+            if !enabled {
+                return Ok(sms::AgentCodeReply::Off);
+            }
+            let found = self.sms.lock().expect("SMS").agent_code(
+                since,
+                sender.as_deref(),
+                crate::now_ms(),
+            );
+            if let Some((code, count)) = found {
+                return Ok(sms::AgentCodeReply::Code(code, count));
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Ok(sms::AgentCodeReply::Timeout);
+            }
+            if slot.is_none() {
+                slot = Some(
+                    self.agent_waiters
+                        .enter()
+                        .context("too many sms-code requests are already waiting")?,
+                );
+            }
+            tokio::select! {
+                _ = &mut arrived => {}
+                changed = config.changed() => changed.context("configuration closed")?,
+                _ = tokio::time::sleep_until(deadline) => return Ok(sms::AgentCodeReply::Timeout),
+                _ = self.wait_shutdown() => bail!("pneud is shutting down"),
+            }
+        }
     }
     /// Notification targets are opaque IDs into this daemon's bounded RAM map.
     /// A cold/stale action cannot recover SMS content from notification history.

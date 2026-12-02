@@ -466,3 +466,228 @@ async fn sms_copy_text_expiry_preserves_a_newer_human_copy() -> Result<()> {
     assert!(matches!(work.selection, OutgoingSelection::Text(c) if c.text == "newer human copy"));
     core.shutdown_actions().await
 }
+
+async fn agent_codes_on(core: &Core) -> Result<()> {
+    core.set_setting("agent_sms_codes".into(), true.into()).await
+}
+async fn agent_code_now(core: &Core, since: u64) -> Result<crate::sms::AgentCodeReply> {
+    core.agent_sms_code(since, Duration::ZERO, None).await
+}
+fn data_files_contain(dir: &std::path::Path, needle: &[u8]) -> Result<bool> {
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.is_file() && std::fs::read(&path)?.windows(needle.len()).any(|w| w == needle) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+#[tokio::test]
+async fn agent_code_is_recorded_while_locked_with_copy_off_and_never_persisted() -> Result<()> {
+    let actions = Arc::new(SmsActions::default());
+    actions.locked.store(true, Ordering::SeqCst);
+    let (dir, core, device) = fixture(actions.clone()).await?;
+    let mut config = core.config();
+    config.copy_sms_codes = false;
+    config.notification_preview = false;
+    core.config.send_replace(config);
+    agent_codes_on(&core).await?;
+    let since = crate::now_ms();
+    let (tx, mut rx) = mpsc::channel(10);
+    core.receive_test(&core.store, &device, Message::Sms(sms_message("Tu clave dinámica es 482913.")), &mut None, &tx).await?;
+    rx.recv().await;
+    let after = crate::now_ms();
+    let crate::sms::AgentCodeReply::Code(code, count) = agent_code_now(&core, since).await? else {
+        bail!("expected a code");
+    };
+    assert_eq!((code.code.as_str(), code.sender.as_str(), count), ("482913", "BancoEstado", 1));
+    assert!((since..=after).contains(&code.arrived_at), "arrival uses the desktop clock");
+    assert!(!format!("{code:?}").contains("482913"));
+    // Several callers may read it; reading does not consume it.
+    assert!(matches!(agent_code_now(&core, since).await?, crate::sms::AgentCodeReply::Code(..)));
+    assert!(actions.clipboard.lock().unwrap().is_empty());
+    // Ambiguous or code-less SMS record nothing new.
+    let later = crate::now_ms() + 1;
+    for text in ["Tu código es 4821 o 9921", "Hola, llego tarde"] {
+        core.receive_test(&core.store, &device, Message::Sms(sms_message(text)), &mut None, &tx).await?;
+        rx.recv().await;
+    }
+    assert!(matches!(agent_code_now(&core, later).await?, crate::sms::AgentCodeReply::Timeout));
+    core.shutdown_actions().await?;
+    assert!(!data_files_contain(&dir.path().join("data"), b"482913")?);
+    assert!(!data_files_contain(&dir.path().join("config"), b"482913")?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn agent_codes_received_while_off_are_never_exposed() -> Result<()> {
+    let actions = Arc::new(SmsActions::default());
+    let (_dir, core, device) = fixture(actions).await?;
+    assert!(!core.config().agent_sms_codes, "off by default");
+    let (tx, mut rx) = mpsc::channel(10);
+    core.receive_test(&core.store, &device, Message::Sms(sms_message("OTP 482913")), &mut None, &tx).await?;
+    rx.recv().await;
+    assert!(matches!(agent_code_now(&core, 0).await?, crate::sms::AgentCodeReply::Off));
+    assert!(core.sms.lock().unwrap().agent_codes.is_empty());
+    agent_codes_on(&core).await?;
+    assert!(core.config().agent_sms_codes);
+    assert!(matches!(agent_code_now(&core, 0).await?, crate::sms::AgentCodeReply::Timeout));
+    // Turning the setting off drops recorded codes, so on again exposes nothing.
+    core.receive_test(&core.store, &device, Message::Sms(sms_message("OTP 551204")), &mut None, &tx).await?;
+    rx.recv().await;
+    assert!(matches!(agent_code_now(&core, 0).await?, crate::sms::AgentCodeReply::Code(..)));
+    core.set_setting("agent_sms_codes".into(), false.into()).await?;
+    assert!(core.sms.lock().unwrap().agent_codes.is_empty());
+    agent_codes_on(&core).await?;
+    assert!(matches!(agent_code_now(&core, 0).await?, crate::sms::AgentCodeReply::Timeout));
+    core.shutdown_actions().await
+}
+
+#[tokio::test]
+async fn agent_codes_respect_receive_policy_and_are_purged_on_unpair_and_setup_removal() -> Result<()> {
+    for ending in ["policy", "unpair", "setup"] {
+        let actions = Arc::new(SmsActions::default());
+        let (_dir, core, device) = fixture(actions).await?;
+        let _session = admit_ui_test_phone(&core, &device, 1)?;
+        agent_codes_on(&core).await?;
+        let (tx, mut rx) = mpsc::channel(10);
+        if ending == "policy" {
+            core.store.pair_settings.lock().unwrap().insert(device.clone(), vec![PeerSetting {
+                key: format!("{device}/{}/sms", core.identity.device_id), enabled: false, hlc: 1, writer_device: device.clone(),
+            }]);
+        }
+        core.receive_test(&core.store, &device, Message::Sms(sms_message("OTP 482913")), &mut None, &tx).await?;
+        rx.recv().await;
+        if ending == "policy" {
+            assert!(core.sms.lock().unwrap().agent_codes.is_empty());
+            core.shutdown_actions().await?;
+            continue;
+        }
+        assert_eq!(core.sms.lock().unwrap().agent_codes.len(), 1);
+        if ending == "unpair" {
+            core.unpair_device(device.clone()).await?;
+        } else {
+            let guard = core.pairing_gate.clone().lock_owned().await;
+            let mut delta = crate::store::members::SetupDelta::default();
+            delta.removed = vec![device.clone()];
+            core.setup_publish(guard, None, None)(delta);
+        }
+        assert!(core.sms.lock().unwrap().agent_codes.is_empty(), "purged on {ending}");
+        assert!(matches!(agent_code_now(&core, 0).await?, crate::sms::AgentCodeReply::Timeout));
+        core.shutdown_actions().await?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sms_code_ipc_waits_times_out_reports_off_and_leaves_other_clients_working() -> Result<()> {
+    use crate::ipc::{self, Command, sms_code_cli, sms_code_exit as exit};
+    async fn cli(socket: &std::path::Path, args: &[&str]) -> (i32, String, String) {
+        let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = sms_code_cli(socket, &args, &mut out, &mut err).await;
+        (code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
+    }
+    let actions = Arc::new(SmsActions::default());
+    let (_dir, core, device) = fixture(actions).await?;
+    let socket = core.paths.socket.clone();
+    // Daemon not reachable, and usage errors before any connection.
+    let (code, out, err) = cli(&socket, &["--since", "0", "--wait", "0"]).await;
+    assert_eq!((code, out.as_str()), (exit::UNREACHABLE, ""));
+    assert!(err.contains("not running"));
+    for bad in [&["--wait", "1"][..], &["--since"], &["--since", "-1"], &["--since", "0", "--bogus"], &["--since", "0", "--since", "1"], &["--since", "0", "--wait", "x"]] {
+        assert_eq!(cli(&socket, bad).await.0, exit::USAGE, "{bad:?}");
+    }
+    let (listener, _owner) = ipc::bind(&socket)?;
+    let (stop, rx) = watch::channel(false);
+    let server = tokio::spawn(ipc::serve(core.clone(), listener, rx));
+    // Setting off (the default).
+    let (code, out, err) = cli(&socket, &["--since", "0", "--wait", "5"]).await;
+    assert_eq!((code, out.as_str()), (exit::OFF, ""));
+    assert!(err.contains("agent_sms_codes"));
+    ipc::request(&socket, ipc::set_command(&["agent_sms_codes".into(), "on".into()])?).await?;
+    assert!(core.config().agent_sms_codes);
+    assert!(std::fs::read_to_string(&core.paths.config)?.contains("agent_sms_codes = true"));
+    // Timeout.
+    let started = std::time::Instant::now();
+    let (code, out, _) = cli(&socket, &["--since", "0", "--wait", "1"]).await;
+    assert_eq!((code, out.as_str()), (exit::TIMEOUT, ""));
+    assert!(started.elapsed() >= Duration::from_millis(900));
+    // A waiting request returns when a matching SMS arrives; others still work.
+    let since = crate::now_ms().to_string();
+    let waiting = tokio::spawn({
+        let socket = socket.clone();
+        let since = since.clone();
+        async move { cli(&socket, &["--since", &since, "--wait", "30", "--sender", "banco", "--json"]).await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while core.agent_waiters.waiting() == 0 { tokio::time::sleep(Duration::from_millis(10)).await; }
+    }).await?;
+    let status = ipc::request(&socket, Command::Status).await?;
+    assert_eq!(status["config"]["agent_sms_codes"], true);
+    let (tx, mut rx) = mpsc::channel(10);
+    let mut other = sms_message("Your Google code is 111222");
+    other.sender = "Google".into();
+    core.receive_test(&core.store, &device, Message::Sms(other), &mut None, &tx).await?;
+    rx.recv().await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!waiting.is_finished(), "--sender must ignore other senders");
+    core.receive_test(&core.store, &device, Message::Sms(sms_message("OTP 482913")), &mut None, &tx).await?;
+    rx.recv().await;
+    let (code, out, err) = tokio::time::timeout(Duration::from_secs(5), waiting).await??;
+    assert_eq!((code, err.as_str()), (0, ""));
+    let reply: serde_json::Value = serde_json::from_str(&out)?;
+    assert_eq!(reply["code"], "482913");
+    assert_eq!(reply["sender"], "BancoEstado");
+    assert_eq!(reply["count"], 1);
+    assert!(reply["received_at"].as_u64().unwrap() >= since.parse::<u64>()?);
+    // Plain output is only the code; count spans distinct values without --sender.
+    let (code, out, _) = cli(&socket, &["--since", &since, "--wait", "0"]).await;
+    assert_eq!((code, out.as_str()), (0, "482913\n"));
+    let (_, out, _) = cli(&socket, &["--since", &since, "--wait", "0", "--json"]).await;
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&out)?["count"], 2);
+    // A client that goes away mid-wait releases its waiter slot.
+    let abandoned = tokio::spawn({
+        let socket = socket.clone();
+        async move { cli(&socket, &["--since", "99999999999999", "--wait", "300"]).await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while core.agent_waiters.waiting() == 0 { tokio::time::sleep(Duration::from_millis(10)).await; }
+    }).await?;
+    abandoned.abort();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while core.agent_waiters.waiting() != 0 { tokio::time::sleep(Duration::from_millis(10)).await; }
+    }).await?;
+    // Turning the setting off during a wait ends it with the off result.
+    let waiting = tokio::spawn({
+        let socket = socket.clone();
+        async move { cli(&socket, &["--since", "99999999999999", "--wait", "30"]).await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while core.agent_waiters.waiting() == 0 { tokio::time::sleep(Duration::from_millis(10)).await; }
+    }).await?;
+    ipc::request(&socket, ipc::set_command(&["agent_sms_codes".into(), "false".into()])?).await?;
+    let (code, out, _) = tokio::time::timeout(Duration::from_secs(5), waiting).await??;
+    assert_eq!((code, out.as_str()), (exit::OFF, ""));
+    assert!(std::fs::read_to_string(&core.paths.config)?.contains("agent_sms_codes = false"));
+    let _ = stop.send(true);
+    tokio::time::timeout(Duration::from_secs(5), server).await???;
+    core.shutdown_actions().await
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sms_code_wait_ends_on_daemon_shutdown() -> Result<()> {
+    let (_dir, core, _device) = fixture(Arc::new(SmsActions::default())).await?;
+    agent_codes_on(&core).await?;
+    let waiting = tokio::spawn({
+        let core = core.clone();
+        async move { core.agent_sms_code(0, Duration::from_secs(300), None).await }
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    core.request_shutdown();
+    assert!(tokio::time::timeout(Duration::from_secs(5), waiting).await??.is_err());
+    core.shutdown_actions().await
+}

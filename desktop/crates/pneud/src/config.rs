@@ -60,6 +60,9 @@ pub struct Config {
     /// Linux also copies received file groups; retain the original config key.
     pub copy_image_to_clipboard: bool,
     pub copy_sms_codes: bool,
+    /// Lets `pneud sms-code` read one-time codes from SMS received in the last
+    /// two minutes. Any process running as this user can then read them.
+    pub agent_sms_codes: bool,
     pub open_in_viewer: bool,
     pub clipboard_sync_to_phone: bool,
     pub clipboard_include_images: bool,
@@ -82,6 +85,7 @@ impl Default for Config {
             notification_preview: true,
             copy_image_to_clipboard: true,
             copy_sms_codes: true,
+            agent_sms_codes: false,
             open_in_viewer: false,
             clipboard_sync_to_phone: true,
             clipboard_include_images: true,
