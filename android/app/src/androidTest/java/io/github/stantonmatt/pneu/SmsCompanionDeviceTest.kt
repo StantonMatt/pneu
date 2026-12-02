@@ -148,6 +148,15 @@ class SmsCompanionDeviceTest {
         compose.waitUntil(5000) {app.prefs.value.sms}
         compose.onNodeWithText(context.getString(R.string.sms_disclosure_title)).assertDoesNotExist()
         assertFalse(device.hasObject(By.pkg("com.android.companiondevicemanager")))
+        // The unlinked detail reopens the system link without turning SMS off.
+        capture("17-settings-unlinked")
+        compose.onNodeWithText("Can't get codes").performClick()
+        compose.waitUntil(10000) {device.hasObject(By.pkg("com.android.companiondevicemanager"))}
+        capture("17-settings-detail-link")
+        device.pressBack()
+        assertTrue(device.wait(Until.gone(By.pkg("com.android.companiondevicemanager")),5000))
+        assertTrue(app.prefs.value.sms)
+        compose.onNodeWithText("Can't get codes").assertIsDisplayed()
         syntheticLink()
         compose.onNodeWithText("SMS messages").performClick()
         compose.waitUntil(5000) {!app.prefs.value.sms}

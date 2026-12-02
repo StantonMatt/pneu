@@ -49,6 +49,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.*
 import io.github.stantonmatt.pneu.data.*
@@ -931,7 +932,10 @@ internal fun pairingScanBlocked(attemptPending:Boolean,installed:Boolean,expired
                     ToggleRow(resources.getString(R.string.pref_screenshots),p.screenshots,divider=false) {toggle("screenshots",it)}
                     ToggleRow(resources.getString(R.string.pref_photos),p.photos) {toggle("photos",it)}
                     ToggleRow(resources.getString(R.string.pref_recordings),p.recordings) {toggle("recordings",it)}
-                    ToggleRow(resources.getString(R.string.pref_sms),p.sms,detail=when { !health.sms->resources.getString(R.string.sms_access_off);SmsCompanionLinks.visible(p) && !companion.associated->resources.getString(R.string.sms_codes_unlinked);else->null}) {toggle("sms",it)}
+                    val smsUnlinked=health.sms && SmsCompanionLinks.visible(p) && !companion.associated
+                    // An existing grant skips the link step; the unlinked detail is the way back to it.
+                    ToggleRow(resources.getString(R.string.pref_sms),p.sms,detail=when { !health.sms->resources.getString(R.string.sms_access_off);smsUnlinked->resources.getString(R.string.sms_codes_unlinked);else->null},
+                        detailClick=if(smsUnlinked)({companion.associate(p.devices,settings=true)}) else null) {toggle("sms",it)}
                 }
                 Header(resources.getString(R.string.group_sharing))
                 PneuCard {
@@ -980,9 +984,13 @@ internal fun pairingScanBlocked(attemptPending:Boolean,installed:Boolean,expired
         scope.launch {if(actions.run(resources.getString(R.string.ui_error_setting)) {devicesModel.renameSelf(name)})renaming=false}
     }
 }
-@Composable internal fun ToggleRow(title: String,checked: Boolean,enabled: Boolean=true,detail: String?=null,divider:Boolean=true,warnDetail:Boolean=false,change: (Boolean) -> Unit) {
+@Composable internal fun ToggleRow(title: String,checked: Boolean,enabled: Boolean=true,detail: String?=null,divider:Boolean=true,warnDetail:Boolean=false,detailClick: (() -> Unit)?=null,change: (Boolean) -> Unit) {
     Row(Modifier.fillMaxWidth().pneuRow(divider).pneuToggle(checked,enabled,onChange=change).heightIn(min=if(detail==null)56.dp else 68.dp).padding(horizontal=16.dp,vertical=8.dp),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(16.dp)) {
-        Column(Modifier.weight(1f).graphicsLayer {alpha=if(enabled)1f else .4f}) {Text(title,style=PneuType.body);if(detail!=null) Text(detail,style=PneuType.subhead,color=if(warnDetail)LocalPneuColors.current.warn else LocalPneuColors.current.danger)}
+        Column(Modifier.weight(1f).graphicsLayer {alpha=if(enabled)1f else .4f}) {
+            Text(title,style=PneuType.body)
+            // A tappable detail is its own target, so tapping it never flips the switch.
+            if(detail!=null) Text(detail,if(detailClick!=null)Modifier.pneuClick(onClick=detailClick) else Modifier,style=if(detailClick!=null)PneuType.subhead.copy(textDecoration=TextDecoration.Underline) else PneuType.subhead,color=if(warnDetail)LocalPneuColors.current.warn else LocalPneuColors.current.danger)
+        }
         PneuSwitch(checked=checked,onCheckedChange=null,enabled=enabled)
     }
 }
