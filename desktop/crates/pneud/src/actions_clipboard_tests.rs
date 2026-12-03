@@ -222,21 +222,58 @@ async fn clipboard_prepare_is_inert_and_returns_every_offered_fingerprint() -> R
     }
     Ok(())
 }
-#[tokio::test]
-async fn clipboard_prepare_failures_are_bounded_and_reaped() -> Result<()> {
-    for mode in ["exit_input", "stall_ready", "partial_ready", "bad_ready"] {
+/// Asserts that a helper in `mode` makes preparation fail within the helper
+/// deadline and leaves no process or job behind.
+///
+/// The short deadline keeps the stalling modes fast, but on a loaded machine
+/// the interpreter can still be starting when it expires. That attempt never
+/// reached `stage`, the failure under test, so it would prove nothing. Retry
+/// it with a doubled deadline instead; the attempt that reaches `stage` checks
+/// reaping.
+async fn assert_prepare_fails_and_reaps(
+    mode: &'static str,
+    stage: &str,
+    customize: impl Fn(&mut FakeHelper),
+) -> Result<()> {
+    let mut deadline = Duration::from_millis(200);
+    loop {
         let dir = crate::test_support::scratch()?;
-        let helper = FakeHelper::new(&dir.path().join("helper"), Payload::Text, mode)?;
+        let mut helper = FakeHelper::new(&dir.path().join("helper"), Payload::Text, mode)?;
+        customize(&mut helper);
         let mut actions = DesktopActions::new(dir.path().into());
         helper.configure(&mut actions);
-        actions.helper_timeout = Duration::from_millis(200);
+        actions.helper_timeout = deadline;
         assert!(
             actions.prepare_clipboard(helper.input(), 1).await.is_err(),
             "{mode}"
         );
-        helper.reaped().await?;
+        // A failed preparation has already killed and waited for the helper,
+        // so no marker can appear after this check.
+        let reached = helper.root.join(stage).exists();
+        if reached {
+            helper.reaped().await?;
+        }
         actions.shutdown().await?;
         assert_eq!(actions.jobs.active(), 0);
+        if reached {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            deadline < Duration::from_secs(10),
+            "{mode}: helper never reached {stage} within {deadline:?}"
+        );
+        deadline *= 2;
+    }
+}
+#[tokio::test]
+async fn clipboard_prepare_failures_are_bounded_and_reaped() -> Result<()> {
+    for (mode, stage) in [
+        ("exit_input", "pid"),
+        ("stall_ready", "prepared"),
+        ("partial_ready", "prepared"),
+        ("bad_ready", "prepared"),
+    ] {
+        assert_prepare_fails_and_reaps(mode, stage, |_| {}).await?;
     }
     Ok(())
 }
@@ -272,15 +309,11 @@ async fn clipboard_commit_failure_keeps_candidate_available_for_explicit_stop() 
 }
 #[tokio::test]
 async fn clipboard_helper_that_never_reads_input_is_bounded_and_reaped() -> Result<()> {
-    let dir = crate::test_support::scratch()?;
-    let mut helper = FakeHelper::new(&dir.path().join("helper"), Payload::Text, "stall_input")?;
-    helper.bytes = vec![b'x'; 1024 * 1024];
-    let mut actions = DesktopActions::new(dir.path().into());
-    helper.configure(&mut actions);
-    actions.helper_timeout = Duration::from_millis(200);
-    assert!(actions.prepare_clipboard(helper.input(), 1).await.is_err());
-    helper.reaped().await?;
-    actions.shutdown().await
+    // A 1 MiB input overflows the pipe, so the write itself stalls.
+    assert_prepare_fails_and_reaps("stall_input", "pid", |helper| {
+        helper.bytes = vec![b'x'; 1024 * 1024];
+    })
+    .await
 }
 
 #[tokio::test]

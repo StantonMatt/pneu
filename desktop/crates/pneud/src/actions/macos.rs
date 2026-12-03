@@ -1091,11 +1091,25 @@ mod tests {
                 .await
                 .is_err()
         );
+        // The UI child must acknowledge before expiry or the wait fails, so
+        // the lifetime is far longer than any acknowledgement takes. Expiry
+        // then runs on tokio's paused clock instead of the wall clock.
         let mut notice = Notice::text("https://example.com");
-        notice.expires = 20;
+        notice.expires = 10_000;
         let (id, wait) = actions.issue_notice(notice, Vec::new(), None, 0).await?;
         wait.await?;
-        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        assert!(actions.targets.lock().unwrap().contains_key(&id));
+        tokio::time::pause();
+        // Overshoot: tokio rounds timer deadlines up to the next millisecond.
+        tokio::time::advance(std::time::Duration::from_secs(11)).await;
+        // advance() wakes the expiry task; yielding lets it run.
+        for _ in 0..100 {
+            if !actions.targets.lock().unwrap().contains_key(&id) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        tokio::time::resume();
         assert!(!actions.targets.lock().unwrap().contains_key(&id));
         assert!(
             actions
