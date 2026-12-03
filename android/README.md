@@ -349,7 +349,10 @@ are consolidated, retaining every distinct fixture configuration and phased test
   actual NetworkCapabilities, without changing routing.
 - Normative protocol wins over obsolete design `shared`/`text` kinds and save
   errors described as ACKs: non-text shares are `file`, text is CLIPBOARD, failed
-  saves are NACKs. The phone advertises `files`, `clipboard_text`, `clipboard_image` and `mesh`.
+  saves are NACKs. The phone advertises `files`, `clipboard_text`, `clipboard_image`,
+  `mesh`, `setup`, `file_resume_v1` and `sms_v2`, plus `ring_v1` while Allow ringing
+  is on. On mobile data with SMS on and the mobile data setting off it advertises only `mesh`,
+  `setup` and `sms_v2` (plus `ring_v1`), keeping SMS and ringing working there.
 - Incoming clipboard messages carry no sensitivity metadata. Android-marked
   sensitive outgoing clips are rejected with `Sensitive clipboard. Not sent.`.
 - Clipboard is connected-only, including shared text and images. Disconnect
