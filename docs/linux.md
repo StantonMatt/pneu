@@ -14,8 +14,9 @@ Download `pneu_<version>_amd64.deb` from the
 sudo apt install ./pneu_*_amd64.deb
 ```
 
-Open **Pneu** in the app menu. It starts the systemd user service in the current
-session; future graphical logins start it automatically. Closing the window
+Open **Pneu** in the app menu. Its entry runs `pneud window`, which starts the
+systemd user service in the current session if it isn't running; future
+graphical logins start it automatically. Closing the window
 keeps transfers running. The package enables the unit globally with Debian's
 `deb-systemd-helper --user`; maintainer scripts never start or restart user
 services. On upgrade, restart your own service or log out and back in to run
@@ -106,7 +107,7 @@ On Ubuntu 24.04, install the source build dependencies plus `dpkg-dev`, then:
 ```sh
 cd desktop
 QMAKE=qmake6 cargo build --release --locked -p pneud
-packaging/linux/build-packages.sh target/release/pneud 2.2.1 /path/to/output
+packaging/linux/build-packages.sh target/release/pneud 2.3.0 /path/to/output
 ```
 
 The script strips a copy of the supplied binary, derives library dependencies

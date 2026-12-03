@@ -9,8 +9,16 @@ when AVFoundation discovers a camera.
 
 ## Install
 
-M2 packages the native daemon and its supervised UI child as a signed
-`Pneu.app` (macOS 15.4 or later). Run from the `desktop` directory on the Mac:
+`Pneu.app` packages the native daemon and its supervised UI child. Release
+downloads ship it as
+[Pneu-macOS.zip](https://github.com/StantonMatt/pneu/releases/latest/download/Pneu-macOS.zip),
+ad-hoc signed, without Developer ID signing or notarization. Unzip it and move
+**Pneu.app** to Applications. Gatekeeper blocks the first open: try opening it,
+then choose **System Settings → Privacy & Security → Open Anyway** and confirm.
+
+To build and install from source, sign with a local identity (see below) so
+macOS permission grants survive rebuilds. Run from the `desktop` directory on
+the Mac:
 
 ```sh
 export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:$HOME/.local/bin:$PATH"

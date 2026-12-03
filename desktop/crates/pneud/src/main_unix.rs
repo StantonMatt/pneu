@@ -190,7 +190,7 @@ async fn async_main(args: Vec<String>) -> Result<()> {
         }
         Some("--help" | "help") => {
             println!(
-                "pneud [send [--to DEVICE] FILE...|run|window|pair|join (stdin)|join-confirm ATTEMPT|join-status ATTEMPT|join-cancel ATTEMPT|close-pairing|status|reload|set KEY VALUE|unpair DEVICE|clipboard DEVICE TEXT|discard-clipboard DEVICE]"
+                "pneud [send [--to DEVICE] PATH...|operation-status OPERATION|run|window|pair|join (stdin)|join-confirm ATTEMPT|join-status ATTEMPT|join-cancel ATTEMPT|close-pairing|status|reload|set KEY VALUE|unpair DEVICE|clipboard DEVICE TEXT|discard-clipboard DEVICE]"
             );
             println!("{}", ipc::SMS_CODE_USAGE);
             #[cfg(target_os = "macos")]
