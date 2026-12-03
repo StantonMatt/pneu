@@ -77,7 +77,7 @@ pneu ($version) stable; urgency=medium
  -- Matthew Stanton <stantonmatthewj@gmail.com>  $(date -R -d "@$SOURCE_DATE_EPOCH")
 CHANGELOG
 gzip -n -9 -c "$stage/changelog" > "$pkg/usr/share/doc/pneu/changelog.gz"
-sed -i "s/^Installed-Size: .*/Installed-Size: $(du -sk "$pkg/usr" | cut -f1)/" "$pkg/DEBIAN/control"
+sed -i "s/^Installed-Size: .*/Installed-Size: $(du -sk --apparent-size "$pkg/usr" | cut -f1)/" "$pkg/DEBIAN/control"
 (cd "$pkg" && find usr -type f -print0 | sort -z | xargs -0 md5sum) > "$pkg/DEBIAN/md5sums"
 # Both installers consume the same assets and original per-user unit.
 install -Dm755 "$pkg/usr/bin/pneud" "$bundle/pneud"
