@@ -168,6 +168,8 @@ impl Core {
                 sms.messages
                     .retain(|(target, _)| !delta.removed.contains(&target.device));
                 sms.bursts.retain(|id, _| !delta.removed.contains(id));
+                sms.agent_codes
+                    .retain(|code| !delta.removed.contains(&code.device));
             }
             let mut connections = sessions.lock().expect("sessions");
             let mut scopes = scopes.lock().expect("actions");

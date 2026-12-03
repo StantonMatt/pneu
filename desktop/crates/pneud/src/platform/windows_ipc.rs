@@ -564,6 +564,7 @@ mod tests {
                     name: "must not send".into(),
                 },
                 connect_checked(&name, &check),
+                Duration::from_secs(20),
             )
             .await;
             let error = result.unwrap_err();
@@ -783,7 +784,7 @@ mod tests {
             let client = nonreading_batch(&name, &mut stalled).await?;
             let overflow = tokio::time::timeout(
                 Duration::from_secs(2),
-                request_connected(Command::Status, async { Ok(client) }),
+                request_connected(Command::Status, async { Ok(client) }, Duration::from_secs(20)),
             )
             .await?;
             assert!(

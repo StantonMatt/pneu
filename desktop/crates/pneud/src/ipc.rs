@@ -129,6 +129,13 @@ pub enum Command {
         key: String,
         value: serde_json::Value,
     },
+    /// `pneud sms-code`: wait for a one-time code (see `Core::agent_sms_code`).
+    SmsCode {
+        since: u64,
+        wait_secs: u64,
+        #[serde(default)]
+        sender: Option<String>,
+    },
     SendClipboard {
         targets: crate::outbox::Targets,
         #[serde(default)]
@@ -528,6 +535,23 @@ async fn handle(core: Arc<Core>, stream: ServerStream) -> Result<()> {
         Command::PinClipboardHistory{id,pinned}=>{core.pin_clipboard_history(id,pinned).await?;serde_json::Value::Null},
         Command::ClearClipboardHistory=>{core.delete_clipboard_history(None).await?;serde_json::Value::Null},
         Command::SetSetting{key,value}=>{core.set_setting(key,value).await?;serde_json::Value::Null},
+        Command::SmsCode{since,wait_secs,sender}=>{
+            ensure!(sender.as_ref().is_none_or(|s| s.chars().count() <= 256),"sender filter is too long");
+            let wait=Duration::from_secs(wait_secs.min(crate::sms::AGENT_CODE_MAX_WAIT_SECS));
+            // Clients keep their write side open and send nothing after the request
+            // (as `pneud sms-code` does), so any read result means the client left;
+            // drop the wait so killed clients don't hold waiter slots.
+            let mut probe=[0u8;1];
+            let reply=tokio::select! {
+                reply=core.agent_sms_code(since,wait,sender)=>reply?,
+                _=tokio::io::AsyncReadExt::read(&mut stream,&mut probe)=>anyhow::bail!("sms-code client disconnected"),
+            };
+            match reply {
+                crate::sms::AgentCodeReply::Code(code,count)=>serde_json::json!({"status":"code","code":code.code,"sender":code.sender,"received_at":code.arrived_at,"count":count}),
+                crate::sms::AgentCodeReply::Off=>serde_json::json!({"status":"off"}),
+                crate::sms::AgentCodeReply::Timeout=>serde_json::json!({"status":"timeout"}),
+            }
+        },
         Command::Rename{name}=>{core.rename(name).await?;serde_json::Value::Null},
         Command::SendClipboard{targets:crate::outbox::Targets::All(_),..} if ask=>core.present_send(crate::ui::window::SendRequest {
             id:crate::random_hex(16),paths:None,targets:crate::ui::captured_authorities(&core.ui_snapshot()),clipboard:true,targeted:false,error:None,
@@ -743,7 +767,15 @@ fn append_page(value: &mut serde_json::Value, page: serde_json::Value) -> Result
     Ok(())
 }
 pub async fn request(path: &Path, command: Command) -> Result<serde_json::Value> {
-    request_connected(command, connect(path)).await
+    request_connected(command, connect(path), Duration::from_secs(20)).await
+}
+/// Marks a failure to reach the daemon's IPC endpoint at all.
+#[derive(Debug)]
+pub struct Unreachable;
+impl std::fmt::Display for Unreachable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("connect to running pneud")
+    }
 }
 #[cfg(unix)]
 type ClientStream = UnixStream;
@@ -752,14 +784,15 @@ type ClientStream = tokio::net::windows::named_pipe::NamedPipeClient;
 async fn request_connected(
     command: Command,
     connection: impl std::future::Future<Output = Result<ClientStream>>,
+    timeout: Duration,
 ) -> Result<serde_json::Value> {
     let encoded = serde_json::to_vec(&command)?;
     ensure!(
         encoded.len() < REQUEST_LIMIT,
         "IPC request exceeds the 4 MiB limit; choose fewer files"
     );
-    tokio::time::timeout(Duration::from_secs(20), async {
-        let stream = connection.await.context("connect to running pneud")?;
+    tokio::time::timeout(timeout, async {
+        let stream = connection.await.context(Unreachable)?;
         #[cfg(windows)]
         if matches!(
             command,
@@ -805,6 +838,166 @@ async fn request_connected(
         Ok(value)
     })
     .await?
+}
+/// `pneud set KEY VALUE`: true/false/on/off become booleans, digits become
+/// numbers, and text settings always stay strings.
+pub fn set_command(args: &[String]) -> Result<Command> {
+    let [key, value] = args else {
+        anyhow::bail!("usage: pneud set KEY VALUE");
+    };
+    let value = match value.as_str() {
+        _ if matches!(key.as_str(), "name" | "save_path" | "clipboard_mode") => {
+            serde_json::Value::String(value.clone())
+        }
+        "true" | "on" => serde_json::Value::Bool(true),
+        "false" | "off" => serde_json::Value::Bool(false),
+        number if !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()) => {
+            serde_json::Value::Number(number.parse::<u64>()?.into())
+        }
+        text => serde_json::Value::String(text.to_owned()),
+    };
+    Ok(Command::SetSetting {
+        key: key.clone(),
+        value,
+    })
+}
+pub const SMS_CODE_USAGE: &str =
+    "usage: pneud sms-code --since UNIX_MS [--wait SECS] [--sender TEXT] [--json]";
+#[derive(Debug, PartialEq, Eq)]
+pub struct SmsCodeArgs {
+    pub since: u64,
+    pub wait_secs: u64,
+    pub sender: Option<String>,
+    pub json: bool,
+}
+/// Parse `pneud sms-code` flags; `Ok(None)` asks for help. Errors are usage errors.
+pub fn parse_sms_code_args(args: &[String]) -> Result<Option<SmsCodeArgs>, String> {
+    let (mut since, mut wait, mut sender, mut json) = (None, None, None, false);
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        let (flag, inline) = match arg.split_once('=') {
+            Some((flag, value)) if flag.starts_with("--") => (flag, Some(value.to_owned())),
+            _ => (arg.as_str(), None),
+        };
+        let mut value = |name: &str| {
+            inline
+                .clone()
+                .or_else(|| args.next().cloned())
+                .ok_or_else(|| format!("{name} needs a value"))
+        };
+        let number = |name: &str, text: String| {
+            text.parse::<u64>()
+                .map_err(|_| format!("{name} needs a whole number"))
+        };
+        match flag {
+            "--help" | "-h" if inline.is_none() => return Ok(None),
+            "--json" if inline.is_none() && !json => json = true,
+            "--since" if since.is_none() => since = Some(number(flag, value(flag)?)?),
+            "--wait" if wait.is_none() => wait = Some(number(flag, value(flag)?)?),
+            "--sender" if sender.is_none() => {
+                let text = value(flag)?;
+                if text.is_empty() || text.chars().count() > 256 {
+                    return Err("--sender needs 1 to 256 characters".into());
+                }
+                sender = Some(text);
+            }
+            "--json" | "--help" | "-h" if inline.is_some() => {
+                return Err(format!("{flag} takes no value"));
+            }
+            "--since" | "--wait" | "--sender" | "--json" => {
+                return Err(format!("{flag} given more than once"));
+            }
+            _ => return Err(format!("unknown option {flag}")),
+        }
+    }
+    Ok(Some(SmsCodeArgs {
+        since: since.ok_or("--since is required")?,
+        wait_secs: wait
+            .unwrap_or(120)
+            .min(crate::sms::AGENT_CODE_MAX_WAIT_SECS),
+        sender,
+        json,
+    }))
+}
+pub mod sms_code_exit {
+    pub const OTHER: i32 = 1;
+    pub const USAGE: i32 = 2;
+    pub const OFF: i32 = 3;
+    pub const TIMEOUT: i32 = 4;
+    pub const UNREACHABLE: i32 = 5;
+}
+/// Run `pneud sms-code`, writing the code to `out` and status lines without
+/// SMS content to `err`. Returns the process exit code.
+pub async fn sms_code_cli(
+    path: &Path,
+    args: &[String],
+    out: &mut impl std::io::Write,
+    err: &mut impl std::io::Write,
+) -> i32 {
+    use sms_code_exit::*;
+    let parsed = match parse_sms_code_args(args) {
+        Ok(Some(parsed)) => parsed,
+        Ok(None) => {
+            let _ = writeln!(out, "{SMS_CODE_USAGE}");
+            return 0;
+        }
+        Err(problem) => {
+            let _ = writeln!(err, "pneud sms-code: {problem}\n{SMS_CODE_USAGE}");
+            return USAGE;
+        }
+    };
+    let command = Command::SmsCode {
+        since: parsed.since,
+        wait_secs: parsed.wait_secs,
+        sender: parsed.sender,
+    };
+    let reply = request_connected(
+        command,
+        connect(path),
+        Duration::from_secs(parsed.wait_secs + 30),
+    )
+    .await;
+    let (code, message) = match reply {
+        Err(error) if error.downcast_ref::<Unreachable>().is_some() => {
+            (UNREACHABLE, "pneud is not running".to_owned())
+        }
+        Err(error) => (OTHER, format!("{error:#}")),
+        Ok(value) => match value["status"].as_str() {
+            Some("code") => {
+                let (Some(code), Some(sender), Some(received_at), Some(count)) = (
+                    value["code"].as_str(),
+                    value["sender"].as_str(),
+                    value["received_at"].as_u64(),
+                    value["count"].as_u64().filter(|n| *n >= 1),
+                ) else {
+                    let _ = writeln!(err, "pneud sms-code: unexpected daemon reply");
+                    return OTHER;
+                };
+                let written = if parsed.json {
+                    writeln!(
+                        out,
+                        "{}",
+                        serde_json::json!({"code":code,"sender":sender,"received_at":received_at,"count":count})
+                    )
+                } else {
+                    writeln!(out, "{code}")
+                };
+                return match written.and_then(|_| out.flush()) {
+                    Ok(()) => 0,
+                    Err(_) => OTHER,
+                };
+            }
+            Some("off") => (
+                OFF,
+                "agent SMS codes are off; turn them on with `pneud set agent_sms_codes true`"
+                    .to_owned(),
+            ),
+            Some("timeout") => (TIMEOUT, "no matching code arrived in time".to_owned()),
+            _ => (OTHER, "unexpected daemon reply".to_owned()),
+        },
+    };
+    let _ = writeln!(err, "pneud sms-code: {message}");
+    code
 }
 /// Shared CLI parser; keep original path semantics and reject links before IPC.
 pub fn send_command(args: &[String]) -> Result<Command> {
@@ -1581,5 +1774,61 @@ mod tests {
         assert!(std::fs::symlink_metadata(path)?.file_type().is_symlink());
         assert_eq!(std::fs::read(foreign)?, b"foreign");
         Ok(())
+    }
+}
+#[cfg(test)]
+mod agent_cli_tests {
+    use super::*;
+    fn strings(args: &[&str]) -> Vec<String> {
+        args.iter().map(|a| a.to_string()).collect()
+    }
+    #[test]
+    fn set_command_parses_booleans_numbers_and_text() -> Result<()> {
+        for (key, raw, expected) in [
+            ("agent_sms_codes", "true", serde_json::json!(true)),
+            ("agent_sms_codes", "on", serde_json::json!(true)),
+            ("agent_sms_codes", "false", serde_json::json!(false)),
+            ("agent_sms_codes", "off", serde_json::json!(false)),
+            ("cache_retention_days", "7", serde_json::json!(7)),
+            ("clipboard_mode", "manual", serde_json::json!("manual")),
+            ("name", "123", serde_json::json!("123")),
+            ("name", "on", serde_json::json!("on")),
+            ("save_path", "/tmp/x", serde_json::json!("/tmp/x")),
+        ] {
+            let Command::SetSetting { key: k, value } = set_command(&strings(&[key, raw]))? else {
+                anyhow::bail!("expected set_setting");
+            };
+            assert_eq!((k.as_str(), value), (key, expected));
+        }
+        assert!(set_command(&strings(&["agent_sms_codes"])).is_err());
+        assert!(set_command(&strings(&["a", "b", "c"])).is_err());
+        Ok(())
+    }
+    #[test]
+    fn sms_code_args_parse_defaults_clamp_and_reject_bad_flags() {
+        let parse = |args: &[&str]| parse_sms_code_args(&strings(args));
+        assert_eq!(
+            parse(&["--since", "5"]),
+            Ok(Some(SmsCodeArgs { since: 5, wait_secs: 120, sender: None, json: false }))
+        );
+        assert_eq!(
+            parse(&["--since=5", "--wait=900", "--sender", "Banco Estado", "--json"]),
+            Ok(Some(SmsCodeArgs { since: 5, wait_secs: 300, sender: Some("Banco Estado".into()), json: true }))
+        );
+        assert_eq!(parse(&["--since", "5", "--wait", "0"]).unwrap().unwrap().wait_secs, 0);
+        assert_eq!(parse(&["--help"]), Ok(None));
+        for bad in [
+            &[][..],
+            &["--wait", "1"],
+            &["--since"],
+            &["--since", "soon"],
+            &["--since", "1", "--wait", "-3"],
+            &["--since", "1", "--sender", ""],
+            &["--since", "1", "--json=yes"],
+            &["--since", "1", "extra"],
+            &["--since", "1", "--json", "--json"],
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
     }
 }

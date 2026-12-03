@@ -382,6 +382,8 @@ pub struct Target {
 pub(crate) struct State {
     pub messages: std::collections::VecDeque<(Target, pneu_proto::Sms)>,
     pub bursts: std::collections::HashMap<pneu_proto::Id, Burst>,
+    /// Codes for `pneud sms-code`, recorded only while `agent_sms_codes` is on.
+    pub agent_codes: std::collections::VecDeque<AgentCode>,
 }
 pub(crate) struct Burst {
     pub started: std::time::Instant,
@@ -399,5 +401,190 @@ impl State {
         }
         self.messages.push_back((target, sms));
         true
+    }
+}
+
+/// How long a recorded agent code stays readable after it reached this daemon.
+pub const AGENT_CODE_TTL_MS: u64 = MAX_AGE_MS;
+/// The longest `pneud sms-code --wait` the daemon honours.
+pub const AGENT_CODE_MAX_WAIT_SECS: u64 = 300;
+const AGENT_CODE_LIMIT: usize = 32;
+/// Concurrent waiters, leaving most of the IPC server's slots for other clients.
+pub const AGENT_CODE_MAX_WAITERS: usize = 8;
+
+/// A detected one-time code kept in RAM only. `arrived_at` is this daemon's
+/// clock when it accepted the SMS, never the phone's timestamp.
+#[derive(Clone)]
+pub struct AgentCode {
+    pub device: pneu_proto::Id,
+    pub code: String,
+    pub sender: String,
+    pub arrived_at: u64,
+}
+impl std::fmt::Debug for AgentCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AgentCode([redacted])")
+    }
+}
+fn live(code: &AgentCode, now: u64) -> bool {
+    now.saturating_sub(code.arrived_at) < AGENT_CODE_TTL_MS
+}
+impl State {
+    pub fn record_agent_code(&mut self, code: AgentCode) {
+        self.prune_agent_codes(code.arrived_at);
+        if self.agent_codes.len() >= AGENT_CODE_LIMIT {
+            self.agent_codes.pop_front();
+        }
+        self.agent_codes.push_back(code);
+    }
+    pub fn prune_agent_codes(&mut self, now: u64) {
+        self.agent_codes.retain(|code| live(code, now));
+    }
+    /// Newest live code that arrived at or after `since`, optionally from a
+    /// sender containing `sender` (case-insensitive), with the number of
+    /// distinct code values that match. Reading never consumes.
+    pub fn agent_code(
+        &mut self,
+        since: u64,
+        sender: Option<&str>,
+        now: u64,
+    ) -> Option<(AgentCode, usize)> {
+        self.prune_agent_codes(now);
+        let wanted = sender.map(str::to_lowercase);
+        let matching: Vec<_> = self
+            .agent_codes
+            .iter()
+            .filter(|code| code.arrived_at >= since)
+            .filter(|code| {
+                wanted
+                    .as_deref()
+                    .is_none_or(|wanted| code.sender.to_lowercase().contains(wanted))
+            })
+            .collect();
+        let distinct = matching
+            .iter()
+            .map(|code| code.code.as_str())
+            .collect::<std::collections::HashSet<_>>()
+            .len();
+        let newest = matching.into_iter().max_by_key(|code| code.arrived_at)?;
+        Some((newest.clone(), distinct))
+    }
+}
+
+/// The outcome of one `pneud sms-code` request.
+#[derive(Debug)]
+pub enum AgentCodeReply {
+    /// The newest matching code and the number of distinct matching values.
+    Code(AgentCode, usize),
+    Off,
+    Timeout,
+}
+
+/// Wakes `pneud sms-code` waiters and bounds how many may wait at once.
+#[derive(Default)]
+pub(crate) struct AgentWaiters {
+    pub arrived: tokio::sync::Notify,
+    active: std::sync::atomic::AtomicUsize,
+}
+pub(crate) struct AgentWaitSlot<'a>(&'a AgentWaiters);
+impl AgentWaiters {
+    pub fn enter(&self) -> Option<AgentWaitSlot<'_>> {
+        use std::sync::atomic::Ordering;
+        self.active
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                (n < AGENT_CODE_MAX_WAITERS).then_some(n + 1)
+            })
+            .ok()
+            .map(|_| AgentWaitSlot(self))
+    }
+}
+#[cfg(test)]
+impl AgentWaiters {
+    pub fn waiting(&self) -> usize {
+        self.active.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+impl Drop for AgentWaitSlot<'_> {
+    fn drop(&mut self) {
+        self.0
+            .active
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+mod agent_code_tests {
+    use super::*;
+    fn code(device: u8, code: &str, sender: &str, arrived_at: u64) -> AgentCode {
+        AgentCode {
+            device: pneu_proto::Id::from_bytes([device; 16]),
+            code: code.into(),
+            sender: sender.into(),
+            arrived_at,
+        }
+    }
+    #[test]
+    fn agent_codes_filter_since_sender_newest_and_expire() {
+        let mut state = State::default();
+        let base = 1_000_000;
+        state.record_agent_code(code(1, "111111", "BancoEstado", base));
+        state.record_agent_code(code(1, "222222", "Google", base + 10));
+        state.record_agent_code(code(1, "333333", "bancoestado", base + 20));
+        let get = |state: &mut State, since, sender: Option<&str>, now| {
+            state.agent_code(since, sender, now).map(|(c, _)| c.code)
+        };
+        assert_eq!(get(&mut state, base, None, base + 30).as_deref(), Some("333333"));
+        assert_eq!(get(&mut state, base + 21, None, base + 30), None);
+        assert_eq!(get(&mut state, base + 20, None, base + 30).as_deref(), Some("333333"));
+        assert_eq!(get(&mut state, 0, Some("GOOG"), base + 30).as_deref(), Some("222222"));
+        assert_eq!(get(&mut state, 0, Some("Banco"), base + 30).as_deref(), Some("333333"));
+        assert_eq!(get(&mut state, base + 1, Some("Bancoestado"), base + 30).as_deref(), Some("333333"));
+        assert_eq!(get(&mut state, 0, Some("Entel"), base + 30), None);
+        // Reading does not consume: a second caller gets the same code.
+        assert_eq!(get(&mut state, 0, None, base + 30).as_deref(), Some("333333"));
+        // Eligible for under 120 s after desktop arrival, then pruned.
+        assert_eq!(
+            get(&mut state, 0, Some("Google"), base + 10 + AGENT_CODE_TTL_MS - 1).as_deref(),
+            Some("222222")
+        );
+        assert_eq!(get(&mut state, 0, Some("Google"), base + 10 + AGENT_CODE_TTL_MS), None);
+        assert_eq!(state.agent_codes.len(), 1);
+        assert_eq!(get(&mut state, 0, None, base + 20 + AGENT_CODE_TTL_MS), None);
+        assert!(state.agent_codes.is_empty());
+        assert_eq!(format!("{:?}", code(1, "482913", "Bank", 1)), "AgentCode([redacted])");
+    }
+    #[test]
+    fn agent_code_count_is_distinct_values_after_since_and_sender() {
+        let mut state = State::default();
+        let base = 1_000_000;
+        state.record_agent_code(code(1, "999999", "Bank", base - 5));
+        state.record_agent_code(code(1, "111111", "Bank", base));
+        state.record_agent_code(code(1, "111111", "Bank", base + 1));
+        let count = |state: &mut State, since, sender: Option<&str>| {
+            state.agent_code(since, sender, base + 10).map(|(c, n)| (c.code, n))
+        };
+        // The same code received twice counts once; earlier codes don't count.
+        assert_eq!(count(&mut state, base, None), Some(("111111".into(), 1)));
+        state.record_agent_code(code(1, "222222", "Google", base + 2));
+        assert_eq!(count(&mut state, base, None), Some(("222222".into(), 2)));
+        assert_eq!(count(&mut state, base, Some("bank")), Some(("111111".into(), 1)));
+        assert_eq!(count(&mut state, base, Some("google")), Some(("222222".into(), 1)));
+        assert_eq!(count(&mut state, 0, None), Some(("222222".into(), 3)));
+    }
+    #[test]
+    fn agent_codes_are_bounded_and_waiters_are_capped() {
+        let mut state = State::default();
+        for n in 0..100 {
+            state.record_agent_code(code(1, &format!("{:06}", n), "Bank", 1_000 + n));
+        }
+        assert_eq!(state.agent_codes.len(), AGENT_CODE_LIMIT);
+        assert_eq!(state.agent_code(0, None, 2_000).unwrap().0.code, "000099");
+        let waiters = AgentWaiters::default();
+        let slots: Vec<_> = (0..AGENT_CODE_MAX_WAITERS)
+            .map(|_| waiters.enter().expect("slot"))
+            .collect();
+        assert!(waiters.enter().is_none());
+        drop(slots);
+        assert!(waiters.enter().is_some());
     }
 }

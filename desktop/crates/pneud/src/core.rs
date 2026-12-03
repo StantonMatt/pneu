@@ -1193,6 +1193,7 @@ pub struct Core {
     clipboard_worker: Mutex<Option<tokio::task::JoinHandle<()>>>,
     sms: Arc<Mutex<crate::sms::State>>,
     sms_gate: tokio::sync::Mutex<()>,
+    agent_waiters: crate::sms::AgentWaiters,
     settings_gate: tokio::sync::Mutex<()>,
     settings_ready: Mutex<HashMap<Id, u64>>,
     next_connection: AtomicU64,
@@ -1382,6 +1383,7 @@ impl Core {
             clipboard_worker: Mutex::new(None),
             sms: Arc::new(Mutex::new(crate::sms::State::default())),
             sms_gate: tokio::sync::Mutex::new(()),
+            agent_waiters: crate::sms::AgentWaiters::default(),
             settings_gate: tokio::sync::Mutex::new(()),
             settings_ready: Mutex::new(HashMap::new()),
             next_connection: AtomicU64::new(1),
@@ -2055,6 +2057,7 @@ impl Core {
             }
             sms.messages.retain(|(target, _)| target.device != device);
             sms.bursts.remove(&device);
+            sms.agent_codes.retain(|code| code.device != device);
             self.store
                 .sms_activated
                 .lock()
@@ -2221,6 +2224,7 @@ impl Core {
         let history_change = previous.clipboard_history != config.clipboard_history;
         let history_enabled = config.clipboard_history;
         let history_store = self.store.clone();
+        let sms = self.sms.clone();
         let runtime = tokio::runtime::Handle::current();
         let (complete, completed) = tokio::sync::oneshot::channel();
         let publish = move || {
@@ -2245,6 +2249,12 @@ impl Core {
                 },
             ));
             drop(automatic);
+            // Intake records under `sms` only after reading the published
+            // setting, so purging after publication leaves nothing behind.
+            let agent_codes_off = !settings.borrow().agent_sms_codes;
+            if agent_codes_off {
+                sms.lock().expect("SMS").agent_codes.clear();
+            }
             if clear_error {
                 let mut ui = ui.lock().expect("UI state");
                 ui.snapshot
@@ -2350,6 +2360,7 @@ impl Core {
             "copy_sms_codes" => {
                 config.copy_sms_codes = serde_json::from_value(value)?;
             }
+            "agent_sms_codes" => config.agent_sms_codes = serde_json::from_value(value)?,
             "copy_image_to_clipboard" => {
                 config.copy_image_to_clipboard = serde_json::from_value(value)?
             }
