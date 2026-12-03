@@ -3,6 +3,7 @@
 use super::{ClipboardOffer, ClipboardRecipient};
 use crate::clipboard_fingerprint::FingerprintKey;
 use crate::config::ClipboardMode;
+use crate::store::history::Capture as HistoryCapture;
 use crate::ui::clipboard::Content;
 use pneu_proto::Id;
 use serde::{Deserialize, Serialize};
@@ -45,9 +46,14 @@ pub(super) enum Payload {
 #[derive(Clone, Debug)]
 pub(super) struct Operation {
     pub token: Token,
+    pub sensitive: bool,
+    pub history: Option<Arc<HistoryCapture>>,
+    pub history_id: Option<String>,
     pub id: Id,
     pub source: Id,
     pub key: Option<Key>,
+    // Local expansion of the same received group, never a new clock.
+    pub file_group: Option<Id>,
     pub created_at: u64,
     pub content: Option<Content>,
     // Full physical payload, before outbound provenance filtering. Repairs use
@@ -62,6 +68,30 @@ pub(super) struct Operation {
     pub observation: Option<Token>,
 }
 impl Operation {
+    fn storage_diagnostic(&self, phase: &str, effects: &mut Vec<Effect>) {
+        if self.received {
+            let kind = match self.payload.as_deref() {
+                Some(Payload::Content(Content::Text(_)))
+                | Some(Payload::Input(crate::actions::ClipboardInput::Text(_))) => "text",
+                _ => "image",
+            };
+            effects.push(Effect::Diagnostic {
+                device: self.source.clone(),
+                message: format!(
+                    "clipboard receive refused: transfer={} kind={kind} phase={phase} code=StorageFailed",
+                    self.id,
+                ),
+            });
+        }
+    }
+    pub fn secret(&self) -> bool {
+        matches!(
+            self.payload.as_deref(),
+            Some(Payload::Input(crate::actions::ClipboardInput::SecretText(
+                _
+            )))
+        )
+    }
     fn fingerprint(&self) -> Fingerprint {
         Fingerprint {
             id: self.id.clone(),
@@ -84,10 +114,19 @@ pub(super) fn hashes(content: &Content) -> Vec<[u8; 32]> {
 pub(super) enum Failure {
     Storage,
     Clipboard,
+    TooLarge,
     Cancelled,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ObservationKind {
+    Initial,
+    Local,
+    Marker,
 }
 #[derive(Clone, Debug)]
 pub(super) enum Event {
+    SecretClearing(Ticket),
+    Skip(Ticket),
     Mode(ClipboardMode),
     Share {
         token: Token,
@@ -97,14 +136,20 @@ pub(super) enum Event {
     },
     ShareReady {
         token: Token,
-        content: Option<Content>,
+        content: Result<Content, Failure>,
+    },
+    ImageTooLarge {
+        token: Token,
+        fingerprint: [u8; 32],
     },
     Observe {
         token: Token,
         id: Id,
         offer: Option<ClipboardOffer>,
         origin: bool,
+        kind: ObservationKind,
         clear: bool,
+        history: Option<Arc<HistoryCapture>>,
     },
     Read {
         token: Token,
@@ -123,6 +168,7 @@ pub(super) enum Event {
     Prepared {
         ticket: Ticket,
         hashes: Vec<[u8; 32]>,
+        payload: Option<Arc<Payload>>,
     },
     HistorySaved {
         ticket: Ticket,
@@ -156,6 +202,18 @@ pub(super) enum Event {
 }
 #[derive(Clone, Debug)]
 pub(super) enum Effect {
+    Diagnostic {
+        device: Id,
+        message: String,
+    },
+    ImageTooLarge {
+        fingerprint: [u8; 32],
+        offer: ClipboardOffer,
+    },
+    RecordHistory {
+        content: Content,
+        capture: Arc<HistoryCapture>,
+    },
     /// Local UI hint, independent from the ordinary sharing classification.
     PairingLink(Option<String>),
     LoadShare {
@@ -198,6 +256,11 @@ pub(super) enum Effect {
 }
 #[derive(Clone, Debug)]
 struct Observation {
+    // Superseded reads may finish history capture, but cannot order or install.
+    superseded: bool,
+    kind: ObservationKind,
+    history: Option<Arc<HistoryCapture>>,
+    oversized: Option<[u8; 32]>,
     token: Token,
     id: Id,
     offer: Option<ClipboardOffer>,
@@ -259,6 +322,8 @@ pub(super) struct State {
     fingerprint_key: FingerprintKey,
     pub history: VecDeque<Fingerprint>,
     current_hashes: Vec<[u8; 32]>,
+    // Session-only fingerprints also suppress marker-stripped manager echoes.
+    secret_hashes: VecDeque<[u8; 32]>,
     physical: Vec<Representation>,
     os_current: bool,
     current: Option<Operation>,
@@ -267,6 +332,8 @@ pub(super) struct State {
     observation: Option<Observation>,
     held_observations: VecDeque<Observation>,
     os_token: Token,
+    os_image_too_large: bool,
+    last_large_notice: Option<[u8; 32]>,
     last_marker: Option<Ticket>,
     stopping_markers: VecDeque<Ticket>,
     queue: VecDeque<Operation>,
@@ -284,6 +351,26 @@ pub(super) struct State {
     shutdown: bool,
 }
 impl State {
+    /// Consume the deduplication key only after the driver's live policy check.
+    pub fn image_notice_posted(&mut self, fingerprint: [u8; 32]) {
+        self.last_large_notice = Some(fingerprint);
+    }
+    #[cfg(target_os = "linux")]
+    pub fn ordering_floor(&self) -> Option<Key> {
+        // BEGIN must follow accepted work even before its OS write completes.
+        // Keep the applied register unchanged until installation succeeds.
+        self.register
+            .iter()
+            .chain(
+                self.queue
+                    .iter()
+                    .chain(self.clocking.iter())
+                    .chain(self.installing.iter().map(|i| &i.operation))
+                    .filter_map(|operation| operation.key.as_ref()),
+            )
+            .max()
+            .cloned()
+    }
     pub fn seed_tickets(&mut self, seed: Ticket) {
         self.next_ticket = seed;
     }
@@ -321,6 +408,9 @@ impl State {
         }
     }
     fn known_hash(&self, hash: &[u8; 32]) -> bool {
+        if self.secret_hashes.contains(hash) {
+            return true;
+        }
         self.physical
             .iter()
             .any(|r| r.hash == *hash && r.received.is_some())
@@ -354,14 +444,30 @@ impl State {
             .all(|hash| self.known_hash(hash))
     }
     fn local_formats(&self, content: Option<Content>) -> Option<Content> {
+        self.filter_formats(content, false)
+    }
+    fn without_secrets(&self, content: Option<Content>) -> Option<Content> {
+        self.filter_formats(content, true)
+    }
+    fn filter_formats(&self, content: Option<Content>, secret_only: bool) -> Option<Content> {
         let known = |bytes: &[u8]| {
-            self.known_hash(&self.fingerprint_key.digest(&Sha256::digest(bytes).into()))
+            let hash = self.fingerprint_key.digest(&Sha256::digest(bytes).into());
+            if secret_only {
+                self.secret_hashes.contains(&hash)
+            } else {
+                self.known_hash(&hash)
+            }
         };
         match content {
-            Some(Content::Text(text)) => (!known(text.as_bytes())).then_some(Content::Text(text)),
+            Some(Content::Text(text)) => (!known(text.as_bytes())
+                && text.len() <= pneu_proto::MAX_CLIPBOARD_BYTES)
+                .then_some(Content::Text(text)),
             Some(Content::Image(image)) => (!known(&image)).then_some(Content::Image(image)),
             Some(Content::Formats(text, image)) => {
-                match (!known(text.as_bytes()), !known(&image)) {
+                match (
+                    !known(text.as_bytes()) && text.len() <= pneu_proto::MAX_CLIPBOARD_BYTES,
+                    !known(&image),
+                ) {
                     (true, true) => Some(Content::Formats(text, image)),
                     (true, false) => Some(Content::Text(text)),
                     (false, true) => Some(Content::Image(image)),
@@ -407,6 +513,15 @@ impl State {
             }))
     }
     fn persist(&mut self, pending: Persistence, effects: &mut Vec<Effect>) {
+        if pending.operation.secret() {
+            effects.push(Effect::Reply {
+                token: pending.operation.token,
+                applied: pending.applied,
+                deduplicated: pending.deduplicated,
+                failure: None,
+            });
+            return;
+        }
         effects.push(Effect::Persist {
             operation: pending.operation.clone(),
             applied: pending.applied,
@@ -496,6 +611,7 @@ impl State {
                 self.observe_physical(&self.current_hashes.clone());
             }
             self.os_current = true;
+            self.os_image_too_large = false;
             self.pinned = install.operation.received.then(|| {
                 (
                     install.operation.source.clone(),
@@ -673,6 +789,9 @@ impl State {
         }
         self.queue = kept;
     }
+    fn held_selection(&self) -> bool {
+        self.held_observations.iter().any(|o| !o.superseded)
+    }
     fn read_slot(&mut self, token: Token) -> Option<&mut Observation> {
         if self.observation.as_ref().is_some_and(|o| o.token == token) {
             return self.observation.as_mut();
@@ -696,6 +815,31 @@ impl State {
                 .unwrap();
             self.held_observations.remove(index).unwrap()
         };
+        if let Some(fingerprint) = observation.oversized {
+            if token == self.os_token {
+                self.os_image_too_large = true;
+            }
+            if token == self.os_token
+                && self.mode == ClipboardMode::Automatic
+                && self.last_large_notice != Some(fingerprint)
+                && let Some(offer) = observation.offer.as_ref()
+                && offer.recipients.iter().any(|r| r.image)
+            {
+                effects.push(Effect::ImageTooLarge {
+                    fingerprint,
+                    offer: offer.clone(),
+                });
+            }
+        }
+        if observation.superseded {
+            effects.push(Effect::Reply {
+                token,
+                applied: false,
+                deduplicated: false,
+                failure: Some(Failure::Cancelled),
+            });
+            return;
+        }
         let (original, fingerprints) = observation.read.unwrap();
         let mut fingerprints = self.fingerprint_key.hashes(&fingerprints);
         if fingerprints.is_empty()
@@ -703,12 +847,18 @@ impl State {
         {
             fingerprints = self.hashes(content);
         }
+        let original = self.without_secrets(original);
         let content = self.local_formats(original.clone());
         self.observe_physical(&fingerprints);
-        if content.is_none()
+        let echo = content.is_none()
             && !fingerprints.is_empty()
-            && fingerprints.iter().all(|hash| self.known_hash(hash))
-        {
+            && fingerprints.iter().all(|hash| self.known_hash(hash));
+        // Hashes identify received representations, not human intent. An
+        // unmarked re-copy of received bytes is also a fresh selection: fence
+        // older remote operations, but never forward those bytes automatically.
+        // Only a native marker can prove an echo. A newer unmarked copy must
+        // supersede an older human read even when its bytes were received.
+        if echo && (observation.kind != ObservationKind::Local || token != self.os_token) {
             if self
                 .current
                 .as_ref()
@@ -727,6 +877,9 @@ impl State {
                 // publication. Its historical key must stay intact: an older
                 // echo is not a repair payload for the register winner.
                 self.current = Some(Operation {
+                    sensitive: false,
+                    history: None,
+                    history_id: None,
                     token,
                     id: fingerprint.id,
                     source: fingerprint.key.source.clone(),
@@ -738,6 +891,7 @@ impl State {
                     offer: None,
                     received: true,
                     legacy: false,
+                    file_group: None,
                     restore: false,
                     repair: false,
                     observation: None,
@@ -747,8 +901,12 @@ impl State {
             self.os_current = fingerprints
                 .iter()
                 .any(|hash| self.current_hashes.contains(hash));
-            if !self.os_current
+            // Only a native Pneu marker proves a stale installation, rather
+            // than an unmarked human re-copy of the same received bytes.
+            if observation.kind == ObservationKind::Marker
+                && !self.os_current
                 && let Some(mut current) = self.current.clone()
+                && current.key == self.register
                 && current.payload.is_some()
             {
                 self.next_repair += 1;
@@ -767,11 +925,11 @@ impl State {
             });
             return;
         }
-        // A genuinely newer local selection cancels older reads and pending
-        // originations. An echo never cancels them, including after our marker.
+        // A fresh unmarked selection supersedes older reads and originations.
+        // Only proven marker echoes took the suppression path above.
         let mut kept = VecDeque::new();
         for old in self.held_observations.drain(..) {
-            if old.token < token {
+            if old.token < token && !old.superseded {
                 effects.push(Effect::CancelRead(old.token));
             } else {
                 kept.push_back(old);
@@ -780,8 +938,11 @@ impl State {
         self.held_observations = kept;
         self.cancel_local_before(token, effects);
         self.invalidate_publications(effects);
-        let hashes = content.as_ref().map(|c| self.hashes(c)).unwrap_or_default();
+        let hashes = fingerprints;
         let operation = Operation {
+            sensitive: false,
+            history: None,
+            history_id: None,
             token,
             id: observation.id,
             source: self
@@ -792,10 +953,11 @@ impl State {
             key: None,
             created_at: 0,
             hashes,
-            restore: content.is_some() && (observation.restore || token != self.os_token),
+            file_group: None,
+            restore: original.is_some() && (observation.restore || token != self.os_token),
             content,
             payload: original.map(Payload::Content).map(Arc::new),
-            offer: if self.mode == ClipboardMode::Automatic {
+            offer: if !echo && self.mode == ClipboardMode::Automatic {
                 observation.offer.filter(|o| !o.recipients.is_empty())
             } else {
                 None
@@ -817,7 +979,7 @@ impl State {
                     && *physical == self.os_token
                     && self.os_current
                     && self.observation.is_none()
-                    && self.held_observations.is_empty()
+                    && !self.held_selection()
                     && (key == &self.register
                         || (operation.key.is_some() && operation.key == self.register))
                     && operation
@@ -838,12 +1000,13 @@ impl State {
         for recipient in &mut offer.recipients {
             let received = |hash: Option<[u8; 32]>| {
                 hash.is_some_and(|h| {
-                    self.physical.iter().any(|r| {
-                        r.hash == h
-                            && r.received
-                                .as_ref()
-                                .is_some_and(|(peer, _)| peer == &recipient.target.device)
-                    })
+                    self.secret_hashes.contains(&h)
+                        || self.physical.iter().any(|r| {
+                            r.hash == h
+                                && r.received
+                                    .as_ref()
+                                    .is_some_and(|(peer, _)| peer == &recipient.target.device)
+                        })
                 })
             };
             recipient.text &= text.is_some() && !received(text);
@@ -854,7 +1017,7 @@ impl State {
     fn pump(&mut self, effects: &mut Vec<Effect>) {
         if self.shutdown
             || self.observation.is_some()
-            || !self.held_observations.is_empty()
+            || self.held_selection()
             || self.clocking.is_some()
             || self.stopping.is_some()
         {
@@ -894,7 +1057,7 @@ impl State {
                     .observation
                     .is_some_and(|token| token != self.os_token)
             {
-                operation.restore = operation.content.is_some();
+                operation.restore = operation.payload.is_some();
             }
             // A repair reasserts the register winner, rather than admitting a
             // new remote operation. Its own legacy timestamp must remain valid.
@@ -922,7 +1085,16 @@ impl State {
                 && key
                     .as_ref()
                     .zip(self.register.as_ref())
-                    .is_some_and(|(key, current)| key <= current)
+                    .is_some_and(|(key, current)| {
+                        key < current
+                            || (key == current
+                                && !(self.os_current
+                                    && operation.file_group.is_some()
+                                    && self.current.as_ref().is_some_and(|old| {
+                                        old.file_group == operation.file_group
+                                            && old.source == operation.source
+                                    })))
+                    })
             {
                 self.finish(operation, true, false, effects);
                 continue;
@@ -941,7 +1113,11 @@ impl State {
                 self.clocking = Some(operation);
                 return;
             }
-            if (equal || !operation.received) && !operation.repair {
+            if (equal || !operation.received)
+                && !operation.sensitive
+                && !operation.repair
+                && operation.history_id.is_none()
+            {
                 // No OS write means the previous offer still serves every one
                 // of its representations. Carry them into the new provenance,
                 // including formats absent from the incoming operation.
@@ -1011,7 +1187,7 @@ impl State {
             };
             self.next_ticket = ticket;
             // Pending fingerprints are visible before helper authorization.
-            if operation.received && operation.key.is_some() {
+            if operation.received && operation.key.is_some() && !operation.secret() {
                 self.remember(operation.fingerprint());
             }
             effects.push(Effect::Prepare {
@@ -1062,6 +1238,7 @@ impl State {
                 event,
                 Event::Observe { .. }
                     | Event::Read { .. }
+                    | Event::ImageTooLarge { .. }
                     | Event::Debounce(_)
                     | Event::AbandonRead(_)
                     | Event::ReadTimeout(_)
@@ -1115,13 +1292,30 @@ impl State {
                 offer,
             } => {
                 let payload = self.current.as_ref().and_then(|o| o.payload.clone());
+                if self.os_image_too_large
+                    && payload.is_none()
+                    && self.mode == ClipboardMode::Manual
+                    && self.observation.is_none()
+                    && !self.held_selection()
+                    && !self.shutdown
+                    && offer.recipients.iter().any(|r| r.image)
+                {
+                    effects.push(Effect::Reply {
+                        token,
+                        applied: false,
+                        deduplicated: false,
+                        failure: Some(Failure::TooLarge),
+                    });
+                    return effects;
+                }
                 if self.shutdown
                     || self.mode != ClipboardMode::Manual
                     || !self.os_current
                     || self.observation.is_some()
-                    || !self.held_observations.is_empty()
+                    || self.held_selection()
                     || offer.recipients.is_empty()
                     || payload.is_none()
+                    || self.current.as_ref().is_some_and(|o| o.sensitive)
                     || self.pending_count() >= 61
                 {
                     effects.push(Effect::Reply {
@@ -1132,6 +1326,9 @@ impl State {
                     });
                 } else if let Some(payload) = payload {
                     let operation = Operation {
+                        sensitive: false,
+                        history: None,
+                        history_id: None,
                         token,
                         id,
                         source,
@@ -1143,6 +1340,7 @@ impl State {
                         offer: Some(offer),
                         received: false,
                         legacy: false,
+                        file_group: None,
                         restore: false,
                         repair: false,
                         observation: None,
@@ -1157,14 +1355,20 @@ impl State {
                 }
             }
             Event::ShareReady { token, content } => {
+                let failure = content
+                    .as_ref()
+                    .err()
+                    .copied()
+                    .unwrap_or(Failure::Clipboard);
                 if let Some((physical, key, mut operation)) = self.sharing.remove(&token) {
                     if self.mode == ClipboardMode::Manual
                         && physical == self.os_token
                         && key == self.register
                         && self.observation.is_none()
-                        && self.held_observations.is_empty()
+                        && !self.held_selection()
                         && self.os_current
-                        && let Some(content) = content
+                        && let Ok(content) = content
+                        && let Some(content) = self.without_secrets(Some(content))
                     {
                         let fingerprints = self.hashes(&content);
                         // File-backed payloads may have been edited since the
@@ -1181,6 +1385,11 @@ impl State {
                                 failure: Some(Failure::Clipboard),
                             });
                         } else {
+                            let image_too_large = self.os_image_too_large
+                                && operation
+                                    .offer
+                                    .as_ref()
+                                    .is_some_and(|o| o.recipients.iter().any(|r| r.image));
                             if let Some(offer) = &mut operation.offer {
                                 self.exclude_received_representations(&content, offer);
                             }
@@ -1193,10 +1402,16 @@ impl State {
                                     token,
                                     applied: false,
                                     deduplicated: false,
-                                    failure: Some(Failure::Cancelled),
+                                    failure: Some(if image_too_large {
+                                        Failure::TooLarge
+                                    } else {
+                                        Failure::Cancelled
+                                    }),
                                 });
                             } else {
                                 operation.hashes = hashes(&content);
+                                operation.payload =
+                                    Some(Arc::new(Payload::Content(content.clone())));
                                 operation.content = Some(content);
                                 effects.extend(self.step(Event::Submit(operation)));
                             }
@@ -1206,7 +1421,7 @@ impl State {
                             token,
                             applied: false,
                             deduplicated: false,
-                            failure: Some(Failure::Clipboard),
+                            failure: Some(failure),
                         });
                     }
                 }
@@ -1216,7 +1431,9 @@ impl State {
                 id,
                 offer,
                 origin,
+                kind,
                 clear,
+                history,
             } => {
                 effects.push(Effect::PairingLink(None));
                 if clear
@@ -1234,13 +1451,19 @@ impl State {
                     // must never keep already-prepared wire content authorized.
                     self.invalidate_publications(&mut effects);
                     self.last_marker = None;
-                    if let Some(old) = self.observation.take() {
-                        if !self.history.is_empty()
-                            || self.current.as_ref().is_some_and(|o| o.restore)
+                    if let Some(mut old) = self.observation.take() {
+                        if (kind == ObservationKind::Marker
+                            && (!self.history.is_empty()
+                                || self.current.as_ref().is_some_and(|o| o.restore)))
+                            || old.history.is_some()
                         {
+                            if kind != ObservationKind::Marker {
+                                old.superseded = true;
+                                old.offer = None;
+                            }
                             // Eight outstanding offers bound descriptors/content.
-                            // Keep earlier reads across unknown offers: the new
-                            // owner may be a manager re-offering received bytes.
+                            // A proven Pneu marker must not discard a pending
+                            // human read whose bytes may need restoration.
                             if self.held_observations.len() == 7
                                 && let Some(old) = self.held_observations.pop_front()
                             {
@@ -1252,13 +1475,44 @@ impl State {
                         }
                     }
                     self.os_current = false;
+                    self.os_image_too_large = false;
                     self.os_token = token;
                     let restore = self
                         .installing
                         .as_ref()
                         .is_some_and(|i| i.phase == Phase::Authorized)
                         || !self.stopping_markers.is_empty();
+                    if kind == ObservationKind::Local {
+                        // Do not let preparation/history IO finish over a copy
+                        // while its provider read or debounce is still pending.
+                        self.stop_install(&mut effects);
+                        self.cancel_local_before(token, &mut effects);
+                        // Admission predates this physical copy. In particular,
+                        // a queued legacy receive must not get a new clock
+                        // after the local fence and then overwrite it.
+                        for operation in std::mem::take(&mut self.queue) {
+                            if operation.received {
+                                self.finish(operation, true, false, &mut effects);
+                            } else {
+                                self.queue.push_back(operation);
+                            }
+                        }
+                        self.held_observations.retain_mut(|old| {
+                            if old.history.is_some() {
+                                old.superseded = true;
+                                old.offer = None;
+                                true
+                            } else {
+                                effects.push(Effect::CancelRead(old.token));
+                                false
+                            }
+                        });
+                    }
                     self.observation = Some(Observation {
+                        superseded: false,
+                        kind,
+                        history,
+                        oversized: None,
                         token,
                         id,
                         offer: if self.mode == ClipboardMode::Automatic {
@@ -1274,12 +1528,19 @@ impl State {
                     effects.push(Effect::ReadTimeout(token));
                 }
             }
+            Event::ImageTooLarge { token, fingerprint } => {
+                if let Some(observation) = self.read_slot(token) {
+                    observation.oversized = Some(fingerprint);
+                }
+            }
             Event::Read {
                 token,
                 content,
                 fingerprints,
                 debounce,
             } => {
+                // History and retained repair payloads share the secret exclusion.
+                let content = self.without_secrets(content);
                 if token == self.os_token
                     && self.observation.as_ref().is_some_and(|o| o.token == token)
                 {
@@ -1292,9 +1553,26 @@ impl State {
                             .map(str::to_owned),
                     ));
                 }
+                // Apply the same received-fingerprint exclusion as resolve_read,
+                // while keeping local history capture independent of debounce.
+                let echo = if fingerprints.is_empty() {
+                    content.as_ref().is_some_and(|content| self.echo(content))
+                } else {
+                    self.fingerprint_key
+                        .hashes(&fingerprints)
+                        .iter()
+                        .all(|hash| self.known_hash(hash))
+                };
+                let history = self.read_slot(token).and_then(|o| o.history.take());
+                if !echo && let (Some(capture), Some(content)) = (history, content.as_ref()) {
+                    effects.push(Effect::RecordHistory {
+                        capture,
+                        content: content.clone(),
+                    });
+                }
                 if let Some(observation) = self.read_slot(token) {
                     observation.read = Some((content, fingerprints));
-                    if !debounce {
+                    if !debounce || observation.superseded {
                         observation.due = true;
                     }
                     self.resolve_read(token, &mut effects);
@@ -1333,7 +1611,7 @@ impl State {
                 }
             }
             Event::Submit(mut operation) => {
-                if !operation.received && !operation.repair {
+                if !operation.received && !operation.repair && operation.history_id.is_none() {
                     if self.mode != ClipboardMode::Automatic
                         && (self.mode == ClipboardMode::Off || operation.observation.is_some())
                     {
@@ -1360,6 +1638,18 @@ impl State {
                 // Three reserved slots cover a local observation clock, the
                 // active local persistence and its latest deferred replacement.
                 if self.shutdown || self.pending_count() >= 61 {
+                    operation.storage_diagnostic(
+                        &format!(
+                            "{} pending={} limit=61",
+                            if self.shutdown {
+                                "actor_shutdown"
+                            } else {
+                                "actor_capacity"
+                            },
+                            self.pending_count()
+                        ),
+                        &mut effects,
+                    );
                     effects.push(Effect::Reply {
                         token: operation.token,
                         applied: false,
@@ -1496,7 +1786,7 @@ impl State {
                     && operation.key.is_none()
                     && self.clocking.is_none()
                     && self.observation.is_none()
-                    && self.held_observations.is_empty()
+                    && !self.held_selection()
                 {
                     effects.push(Effect::Clock {
                         token: operation.token,
@@ -1568,12 +1858,14 @@ impl State {
                         .filter(|i| i.operation.token == token)
                         .map(|i| i.ticket)
                     {
+                        operation.storage_diagnostic("actor_clock", &mut effects);
                         self.terminate_install(
                             ticket,
                             Terminal::Failed(Failure::Storage),
                             &mut effects,
                         );
                     } else {
+                        operation.storage_diagnostic("actor_clock", &mut effects);
                         effects.push(Effect::Reply {
                             applied: false,
                             token,
@@ -1583,7 +1875,11 @@ impl State {
                     }
                 }
             }
-            Event::Prepared { ticket, hashes } => {
+            Event::Prepared {
+                ticket,
+                hashes,
+                payload,
+            } => {
                 if self.installing.as_ref().is_some_and(|i| {
                     i.ticket == ticket
                         && i.phase == Phase::Preparing
@@ -1604,7 +1900,16 @@ impl State {
                     .as_mut()
                     .filter(|i| i.ticket == ticket && i.phase == Phase::Preparing)
                 {
+                    if let Some(payload) = payload {
+                        install.operation.payload = Some(payload);
+                    }
                     for hash in hashes {
+                        if install.operation.secret() && !self.secret_hashes.contains(&hash) {
+                            if self.secret_hashes.len() >= 128 {
+                                self.secret_hashes.pop_front();
+                            }
+                            self.secret_hashes.push_back(hash);
+                        }
                         if !install.operation.hashes.contains(&hash) {
                             install.operation.hashes.push(hash);
                         }
@@ -1615,7 +1920,7 @@ impl State {
                         // Store allocation has returned; never replace it.
                     } else {
                         install.phase = Phase::Saving;
-                        if install.operation.received {
+                        if install.operation.received && !install.operation.secret() {
                             let fingerprint = install.operation.fingerprint();
                             self.remember(fingerprint);
                         }
@@ -1635,6 +1940,9 @@ impl State {
                     if success {
                         install.phase = Phase::Ready;
                     } else {
+                        install
+                            .operation
+                            .storage_diagnostic("actor_history", &mut effects);
                         self.terminate_install(
                             ticket,
                             Terminal::Failed(Failure::Storage),
@@ -1663,18 +1971,44 @@ impl State {
             Event::Failed(ticket) | Event::Timeout(ticket) => {
                 self.terminate_install(ticket, Terminal::Failed(Failure::Clipboard), &mut effects);
             }
+            Event::SecretClearing(ticket) => {
+                if self.owner == Some(ticket)
+                    && self.current.as_ref().is_some_and(Operation::secret)
+                {
+                    self.stopping_markers.push_back(ticket);
+                    while self.stopping_markers.len() > 64 {
+                        self.stopping_markers.pop_front();
+                    }
+                }
+            }
+            Event::Skip(ticket) => {
+                self.terminate_install(ticket, Terminal::Superseded, &mut effects)
+            }
             Event::Stopped(ticket) => {
                 self.terminate_install(ticket, Terminal::Reaped, &mut effects);
                 if self.stopping == Some(ticket) {
                     self.stopping = None;
                 }
                 if self.owner == Some(ticket) {
+                    if self.current.as_ref().is_some_and(Operation::secret) {
+                        self.current = None;
+                        self.current_hashes.clear();
+                        self.physical.clear();
+                        self.os_current = false;
+                        self.pinned = None;
+                    }
                     self.owner = None;
                 }
             }
             Event::Persisted { token, success } => {
                 if let Some(pending) = self.persistence.remove(&token) {
+                    if !success {
+                        pending
+                            .operation
+                            .storage_diagnostic("actor_persist", &mut effects);
+                    }
                     let explicit = !pending.operation.received
+                        && pending.operation.history_id.is_none()
                         && !pending.operation.repair
                         && pending.operation.observation.is_none();
                     let publish = success

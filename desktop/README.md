@@ -1,6 +1,6 @@
 # Pneu desktop core
 
-`pneud` 2.2.2 is the Linux, macOS and Windows daemon; `pneu-sim` is a legacy
+`pneud` 2.3.0 is the Linux, macOS and Windows daemon; `pneu-sim` is a legacy
 phone transport simulator. Shared syntax and framing live in `pneu-proto`;
 the [wire protocol](../docs/PROTOCOL.md) defines mesh negotiation and delivery.
 Nothing in this directory installs automatically.
@@ -113,6 +113,27 @@ closes its sessions, removes its own Unix socket and stops its clipboard helper.
 An advisory lock prevents competing daemons from recovering the same store.
 A stale socket is reclaimed only under its runtime lock after an owner/type
 check and a refused connection.
+
+## SMS from Android
+
+Turn on **SMS messages** under Android Settings → Send automatically and allow SMS access. Each paired computer receives messages by default; **Send SMS** / **Receive SMS** controls each pair. Computers running an older Pneu must be updated first. Only new real SMS broadcasts are forwarded, not RCS, MMS or other notifications. Pause also pauses SMS; offline messages expire from phone memory after two minutes.
+
+SMS notices always show, even when **Show notifications** for received files is off. Detected one-time codes are masked; **Copy codes to clipboard** (on by default) copies only the code. **Copy Code** and **Copy Text** retry explicitly. Secret copies set the platform's history exclusion markers, are never forwarded by Pneu, and clear after 60 seconds only while the same copy still owns the clipboard. On macOS this is best-effort: a change-count re-check immediately precedes clearing, but AppKit cannot make those two operations atomic. A newer clipboard change wins over an arriving code. Automatic copy skips locked sessions. Linux queries logind, then the session screensaver; macOS checks the console lock property and Windows checks the input desktop. If a lock query is unavailable, the approved fallback permits copying. Clipboard managers must honor the platform markers to exclude history.
+
+### Codes for local agents
+
+`agent_sms_codes` (off by default; there is no UI toggle) lets scripts and sign-in agents read detected codes with `pneud sms-code`, even while the screen is locked and regardless of **Copy codes to clipboard**. Turn it on with `pneud set agent_sms_codes true` (or edit `config.toml` and run `pneud reload`); `pneud set KEY VALUE` changes any setting `set_setting` accepts. Only codes that arrive while the setting is on are kept, only from phones allowed to send SMS to this computer, in memory only, for two minutes after they reach this computer. Unpairing, removing a device in setup or turning the setting off drops them.
+
+```sh
+pneud sms-code --since "$(python3 -c 'import time;print(int(time.time()*1000))')" --wait 120 --sender Google --json
+```
+
+- `--since UNIX_MS` (required): only codes that reached this computer at or after this time, by this computer's clock.
+- `--wait SECS`: how long to wait for one (default 120, at most 300, `0` doesn't wait). It returns as soon as a match arrives.
+- `--sender TEXT`: case-insensitive substring of the SMS sender.
+- `--json`: print `{"code":…,"sender":…,"received_at":…,"count":…}`, where `count` is the number of distinct matching codes; otherwise only the code is printed.
+
+The newest matching code wins and reading doesn't consume it. Exit codes: `0` found, `2` bad flags, `3` setting off (also if it's turned off while waiting), `4` timed out, `5` pneud not running, `1` other errors. While it's on, any process running as this user can read codes received in the last two minutes.
 
 ## UI API
 
@@ -372,3 +393,37 @@ close on cancellation. Notification activation tokens are consumed for their
 associated action; missing tokens are not inherited from an earlier action.
 Tray launches have no activation token and remain subject to KWin focus
 prevention. Choose Folder may also open behind other windows.
+
+## Received files on the clipboard
+
+On Plasma 6 Wayland, **Copy received files to clipboard** copies a single image
+as image data and other files as file references. Consecutive transfers
+from the same device, connection and file kind form a group when the next begins
+less than four seconds after the preceding completion, up to 30 seconds between
+starts or 128 files. Slow transfers keep the group captured when they began.
+Every completion updates the entire group while it remains the clipboard winner;
+newer copied content takes precedence. On mesh links, a group uses its first
+file's sender BEGIN stamp, or its receive-start time for an unclocked regular
+file. Images without a sender stamp are not copied. Group expansions retain
+that first ordering key. Legacy links retain their existing effect-boundary
+clock behavior. Separate sends inside that window can combine.
+The wire protocol has no batch ID.
+
+File groups offer `text/uri-list` (CRLF-separated, percent-encoded `file://` URLs),
+`application/x-kde4-urilist`, `x-special/gnome-copied-files` with `copy` semantics,
+and `application/x-kde-cutselection=0`. Chromium's Wayland
+[`ClipboardOzone::ReadFilenames`](https://source.chromium.org/chromium/chromium/src/+/main:ui/base/clipboard/clipboard_ozone.cc)
+reads `text/uri-list`. Saved files must remain at their received paths to paste.
+Cached files use private temporary links with the original filename until the
+clipboard offer closes. The existing `copy_image_to_clipboard` configuration key and saved choice are
+preserved. macOS and Windows retain **Copy images to clipboard** and their
+single-image behavior.
+
+The opt-in Chrome paste check runs in a private virtual KWin compositor with a
+throwaway browser profile and loopback test page (requires Chrome, Node 22+,
+Python Pillow and `fusermount3`):
+
+```sh
+CARGO_TARGET_DIR="$HOME/.cache/agent-scratch/pneu/clipboard-target" cargo build -p pneud --example received_files_offer
+python3 crates/pneud/tests/linux/clipboard_files_chrome.py "$HOME/.cache/agent-scratch/pneu/clipboard-target/debug/examples/received_files_offer"
+```
