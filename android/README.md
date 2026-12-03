@@ -62,8 +62,10 @@ upload checklist are in [play/](play/checklist.md).
   clipboard actions open a focused activity because Android blocks background
   clipboard reads.
 - `data/`: DataStore preferences, per-computer trust/settings and clipboard
-  clocks; Room schema 11 stores outgoing artifacts and per-recipient deliveries,
-  receipts, automatic-media admission journals and received-file records.
+  clocks; `QueueDatabase` (Room version 13, `outgoing.db`) stores outgoing
+  artifacts and per-recipient deliveries, receipts, automatic-media admission
+  journals and received-file records. `SavedClipsDatabase` (Room version 2,
+  `clipboard-history.db`) holds saved clips.
   Settings synchronize both clipboard directions and automatic phone media for
   each pair. See the [main README](../README.md#settings) for defaults.
 - `media/ScreenshotObserver`: publication-complete screenshots/photos/recordings
@@ -79,7 +81,8 @@ upload checklist are in [play/](play/checklist.md).
   metered networks, automatic images are JPEG quality 85, long edge ≤2560,
   with EXIF orientation applied; recordings wait. Shared files stay unchanged.
 - `features/ClipboardDelivery`: incoming text and image effects share one
-  device-wide mesh ordering register and recent echo history. Text OS denial
+  device-wide mesh ordering register and a 64-entry hash list for echo
+  suppression (`data/ClipboardHistory`, separate from saved clips). Text OS denial
   NACKs; optional image-copy failure does not undo a saved-file receipt.
   Stale/replayed operations do not reapply. Outgoing clipboard text,
   shared text/links and clipboard images capture live sessions and never migrate
@@ -115,10 +118,84 @@ upload checklist are in [play/](play/checklist.md).
   exemption as satisfying **Never sleeping apps**; background-kill evidence is
   still shown when present.
 
+## Phone features
+
+- **SMS forwarding** (`features/SmsForwarder`, `SmsPermission`): `SmsReceiver`
+  handles `SMS_RECEIVED` behind `BROADCAST_SMS` and needs only `RECEIVE_SMS`;
+  no SMS provider, `READ_SMS` or contacts access. Every system request shows the
+  prominent disclosure. `SmsQueue` is RAM-only: at most 128 messages, each
+  expiring two minutes after arrival on the monotonic clock. Admission and
+  delivery require **SMS messages**, the permission, no pause, a live binding,
+  the computer's `sms_v2` and the pair's SMS switch; a change to any of them
+  drops queued messages. On mobile data that policy excludes, a connection kept
+  for SMS advertises only `mesh`, `sms_v2`, `setup` and `ring_v1` (when allowed).
+  Computers detect and copy codes.
+- **SMS codes on Android 17** (`features/SmsCompanion`): on API 37+, Android
+  delivers SMS codes to Pneu only after a CompanionDeviceManager link (see
+  [declarations](play/declarations.md)). `SmsCompanionModel` requests one
+  through the system Bluetooth chooser (`BluetoothDeviceFilter`, null profile,
+  no companion permissions; manifest feature
+  `android.software.companion_device_setup`, not required). Granting SMS chains
+  the link; afterwards the **Can't get codes** detail on **SMS messages** and the
+  **SMS codes** permission row open it. CDM is the only link state. Unpairing the
+  last computer disassociates; Bluetooth bonds are never removed.
+- **Notification mirroring** (`features/PhoneNotificationListener`,
+  `NotificationMirroring`): the exported listener service behind
+  `BIND_NOTIFICATION_LISTENER_SERVICE`. Local `NotificationConsent` is off by
+  default, per computer and per app, independent of pair settings, with
+  **Only show app names**. Only alerting, non-ongoing, non-summary, non-secret
+  personal-profile notifications from other apps qualify. Each connection
+  starts with CLEAR, then mirrors only later live posts: newest 128, first line
+  of title (1024 bytes) and text (8192 bytes), 64-px PNG icons up to 8 KiB once
+  per app. A token bucket shared by all connections allows bursts of 20 events,
+  refilling at 10 per second. There is no queue or disk history.
+- **Ring** (`features/PhoneRinging`, `RingingActivity`, `RingStopReceiver`):
+  **Allow ringing** (on by default) advertises `ring_v1`. Ringing plays the
+  alarm sound at maximum alarm volume with vibration for 30 seconds, showing a
+  high-importance notification and a lock-screen full-screen activity
+  (`USE_FULL_SCREEN_INTENT`, `MODIFY_AUDIO_SETTINGS`, `VIBRATE`, `WAKE_LOCK`).
+  The surface, notification Stop, screen off, any computer, timeout, disabling,
+  pause, a revoked pairing or service stop end it. The prior alarm volume is
+  journaled and restored, including after process death; a ring never replays.
+- **Battery** (`features/PhoneBattery`, `PhoneComputerState`): each mesh session
+  with a computer advertising `battery_v1` reads the sticky
+  `ACTION_BATTERY_CHANGED` sample and sends whole-percent level and charging
+  state, at most once a second on change and every five minutes otherwise.
+  Turning off **Show battery level** (on by default) or pausing sends a clear.
+  Nothing is persisted.
+- **Folder sends** (`features/FolderSends`, `FolderSource`, `FolderCopy`,
+  `FolderSentNotifications`): **Send folder** uses `OpenDocumentTree`. Pneu takes
+  a persistable read grant for preparation and pending attempts and releases it
+  afterwards. The manifest allows 10,000 entries, depth 32, 8 MiB and 64 GiB of
+  content. Files are read in place; a change after Preparing fails the send.
+  Recipients need `files`, `file_resume_v1` and `folder_v1`; connected ones
+  without them show as needing an update. The phone sends folders but never
+  receives them.
+- **Byte-level resume** (`features/FileReceiveMachine`, `ReceiveSpool`,
+  `connection/FileSendPhase`): with `file_resume_v1` on both sides, FILE_BEGIN
+  carries `resume` and the receiver replies FILE_READY with its durable offset;
+  senders wait up to 120 seconds. Receive stages are private seekable files whose
+  Room offsets commit only after `force()`; partials expire 24 hours after their
+  last progress, within 2 GiB and 64 stages. Sensitive items never resume, and
+  nonseekable folder documents restart at zero.
+- **Saved clips** (`data/SavedClips`, `ClipboardHistoryScreen`): **Keep history**
+  is off by default and starts empty. It keeps sent and received clipboard text
+  (up to 1 MiB) and images (up to 20 MiB, with 128-px thumbnails) in app storage,
+  skipping sensitive clips. Up to 50 recent items plus 25 pins, which don't count
+  toward the 50; duplicates move to the top. **Clear all** keeps pins; turning
+  history off deletes everything.
+
+Tests: `SmsQueueTest`, `SmsCompanionTest`, `SmsCompanionDeviceTest`,
+`SmsCompanionLegacyDeviceTest`, `NotificationMirrorTest`,
+`NotificationMirrorDeviceTest`, `NotificationScreensDeviceTest`,
+`RingVolumeRecoveryTest`, `PhoneBatteryTest`, `PhoneComputerDeviceTest`,
+`FolderSendDeviceTest`, `FolderScreensDeviceTest`, `ResumeTransferDeviceTest`,
+`FileResumeMachineTest`, `SavedClipsTest` and `SavedClipsMigrationTest`.
+
 ## Pairing and test peer
 
 On the computer, use **Add Device… → Phone**. In the phone's Devices card,
-choose **Add computer**, scan the QR and confirm. Repeat to add more computers;
+choose **Add device**, scan the QR and confirm. Repeat to add more computers;
 the phone supports up to 16, including lost pairings. The phone can send to one
 or all eligible computers and receive files and clipboard from each.
 
@@ -192,15 +269,21 @@ more suites by name, for example:
 
 | Suite | Coverage |
 |---|---|
-| `local` | Shared fixture-reset/transport invariants; Main/Core onboarding/service/queue; complete Full/Second/Eighth/Advisory classes; pass 4–7 storage/UI, advisory storage, pass 10/12/14–16/20–22 classes; offline queue policy and all EXIF preview/thumbnail transforms; original Recent opening; first-load failure; pairing-loss tile/Home recovery; immediate Home/task removal/rotation shares; host-prepared permanent permission denial. |
+| `nov2` | 2.3.0 classes with in-app fixtures: reinstall replacement and resend, SAF folder sends (resumed offsets, changed sources, pipe-backed documents, grant release, old-peer failure), byte-level resume in both directions with cancel and saturated-lane control frames, Ring at alarm volume with restore and stop sources, battery/Ring absence on legacy peers, notification mirroring through an authenticated mesh peer with opt-out clearing, and folder/notification screenshots. |
+| `local` | Shared fixture-reset/transport invariants; saved clipboard history UI and integration; queue migration from Room version 11; Main/Core onboarding/service/queue; complete Full/Second/Eighth/Advisory classes; pass 4–7 storage/UI, advisory storage, pass 10/12/14–16/20–22 classes; offline queue policy and all EXIF preview/thumbnail transforms; original Recent opening; first-load failure; pairing-loss tile/Home recovery; immediate Home/task removal/rotation shares; host-prepared permanent permission denial. |
 | `cold` | Fresh-install deep-link confirmation witnessed before instrumentation; force-stopped single-file, multiple-file and text SENDs with queued Room rows witnessed before verification. |
 | `connection` | Deep-link rejection/confirmation retry plus complete pass 4/5/6 real mTLS classes: DNS fallback, staged snapshots, partial-file NACK, receipt/storage faults, interrupted/latest text and binding-reset recovery. |
-| `faults` | All 24 ConnectionFault scenarios with their required peer flags: completion/fallback storage recovery, ineligible-selection backoff, both 200 MiB transfers, capabilities, stalled writes, absolute deadlines, source revocation, unauthorized and generic TLS failures. |
+| `faults` | All 27 ConnectionFault scenarios with their required peer flags: completion/fallback storage recovery, ineligible-selection backoff, both 200 MiB transfers, capabilities, stalled writes, absolute deadlines, source revocation, unauthorized and generic TLS failures. |
+| `receive` | Real-peer receive in legacy and mesh modes: a computer photo, PDF and lost-ACK replay publish to one destination without media read permissions and are never sent back; files completed before a lost pairing result NACK `storage_failed` (retryable) and are never published. |
 | `tls` | Keystore mutual TLS, wrong-pin/plaintext address fallback, TLS 1.2 rejection and exact pinned leaf with invalid TLS 1.3 CertificateVerify. |
 | `features` | Complete Features class: pairing recovery after expiry, silent TLS candidates, share/clipboard (including chooser-granted bytes verified at the authenticated peer), SystemUI tiles, pause/observation boundaries, mid-copy policy invalidation/rescan delivery and latest-text delivery. |
 | `policy` | Complete Policy class: actual metered route, mobile encoding, optimized recovery, recordings, mid-copy policy invalidation/rescan delivery, multiple shares, clipboard sensitivity/echo/receipts and staging capacity. |
 | `upload` | Hash-verified 160 MiB upload lasting over 180 seconds with no PC traffic before ACK. |
 | `daemon` | Builds this worktree's real `pneud`, pairs with private XDG state, unpairs while phone is offline, and verifies exactly three unauthorized frames followed by Pairing lost. |
+
+`SmsCompanionDeviceTest` (isolated API 37 emulator) and
+`SmsCompanionLegacyDeviceTest` (pre-17 emulator) are outside the runner's suites;
+run each class directly with `am instrument`. Both skip on other devices.
 
 Features waits report their step names in instrumentation output and timeout
 assertions. Chooser sharing follows its activity operation to the exact Room row,

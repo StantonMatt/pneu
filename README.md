@@ -12,10 +12,15 @@ Pneu connects your Android phones and Linux, Mac or Windows computers directly. 
 
 - Send new phone screenshots to all connected computers automatically. Camera photos and screen recordings are optional.
 - Send files to one or all connected devices, including the phone: use **Send with Pneu** in Dolphin, **Send Files…** in the desktop window, **Send Files To** in the Mac menu bar, **Share → Pneu** or dropping files on the window on Windows, `pneud send --to`, or **Share → Pneu** on Android.
+- Send folders from the phone (**Send folder**) or a computer (**Send Folder…**) to computers. The phone can't receive folders yet.
 - Share clipboard text automatically between computers and from computers to the phone. Phone → computers needs a tap because Android blocks background clipboard reading.
-- Save received files, show notifications, copy supported images to the clipboard, or open images in a viewer (off by default).
+- Keep a searchable clipboard history with pins on each device (**Keep history**, off by default).
+- Save received files, show notifications, copy received files to the clipboard (all files received together on Linux; images on Mac and Windows), or open images in a viewer (off by default).
+- See the phone's battery level on your computers, and **Ring Phone** from a computer to find it: it rings at full alarm volume for up to 30 seconds per ring, with a full-screen ringing screen when Android allows full-screen alerts.
+- Mirror notifications from the phone apps you pick to the computers you choose (off by default; needs Android notification access).
+- Forward new SMS to your computers, with one-time codes masked and copied to the clipboard (off by default). Local scripts and agents can read recent codes with [`pneud sms-code`](desktop/README.md#codes-for-local-agents) once you turn it on.
 
-It connects over the LAN or through Tailscale. Desktop files have a durable per-recipient queue; phone files also survive reconnects once queued. Clipboard sends require a live connection.
+It connects over the LAN or through Tailscale. Desktop files have a durable per-recipient queue; phone files also survive reconnects once queued. Interrupted file and folder transfers resume where they stopped. Clipboard sends require a live connection.
 
 ## How it works
 
@@ -78,7 +83,7 @@ cd android
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
-Connect the phone with USB debugging enabled and approve its debugging prompt before sideloading. Closed testing on Google Play is coming; [join the test](https://play.google.com/apps/testing/io.github.stantonmatt.pneu) once it is available. See the [Android README](android/README.md) for SDK setup and checks.
+Connect the phone with USB debugging enabled and approve its debugging prompt before sideloading. The app is also in Google Play closed testing; join through the [download page](https://stantonmatt.github.io/pneu/). See the [Android README](android/README.md) for SDK setup and checks.
 
 ## First run
 
@@ -87,6 +92,7 @@ Connect the phone with USB debugging enabled and approve its debugging prompt be
 3. Open the desktop window from the tray/menu bar or with `pneud window`, then choose **Add Device… → Phone**. On the phone, choose **Add device**, allow the camera, scan the computer's QR code and confirm pairing. Repeat for each computer.
 4. To pair computers, choose **Add Device… → Computer → Show Pairing Code** on one. On the other, use **Paste Link** with its `pneu://pair` link, or **Scan QR Code** on a Mac with a camera. Confirm pairing when prompted. Pair every link you want to use directly.
 5. Optionally add the **Pneu** and **Send clipboard** Quick Settings tiles for Pause/Resume and sending the phone clipboard.
+6. Optionally turn on **SMS messages** or **Show notifications** in the phone's Settings. Pneu then asks for SMS or notification access. On Android 17+, SMS codes also need a computer link through Android's Bluetooth chooser; if it was skipped, tap **Can't get codes** under **SMS messages**.
 
 ## Settings
 
@@ -97,9 +103,14 @@ Open **Settings** in the desktop window or Android app. Select a device to chang
 | Screenshots | On |
 | Camera photos | Off |
 | Screen recordings | Off |
+| SMS messages | Off |
 | Show in share sheet | On |
 | Choose devices each time | Off |
 | Send button in notification | On |
+| Keep history | Off |
+| Show notifications (on computers) | Off |
+| Show battery level | On |
+| Allow ringing | On |
 | Direct on home Wi-Fi | On |
 | Tailscale when away | On |
 | Use mobile data | On |
@@ -111,12 +122,15 @@ Open **Settings** in the desktop window or Android app. Select a device to chang
 | --- | --- |
 | Share clipboard | Automatically |
 | Include images | On |
+| Keep history | Off |
 | Choose devices each time | Off |
 | Queue for offline devices | Off |
 | Save to folder | On (Linux: system pictures folder + `Pneu`, e.g. `~/Pictures/Pneu` or `~/Imágenes/Pneu`; Mac: `~/Downloads/Pneu`; Windows: `Downloads\Pneu`) |
 | Show notifications | On |
 | Copy received files to clipboard (Linux) / Copy images to clipboard (macOS/Windows) | On |
 | Open in image viewer / Open in Preview | Off |
+| Copy codes to clipboard (shown once a paired phone turns on SMS) | On |
+| `agent_sms_codes` for [`pneud sms-code`](desktop/README.md#codes-for-local-agents) (no UI toggle) | Off |
 | Open at login (Mac / packaged Windows) | On at first installation/open on Mac; enabled in the Windows package |
 
 | Per-device switch | Default |
@@ -124,6 +138,7 @@ Open **Settings** in the desktop window or Android app. Select a device to chang
 | Send clipboard | On |
 | Receive clipboard | On |
 | Automatic sending (phone) / Receive automatic photos (computer) | On |
+| Send SMS (phone) / Receive SMS (computer) | On |
 
 The automatic-media switch applies only to phone → computer pairs and covers the enabled screenshot, photo and recording kinds. Computer pairs have the two clipboard switches. Turning off a pair's clipboard direction also suppresses copying received images to that clipboard; ordinary file saving remains available.
 

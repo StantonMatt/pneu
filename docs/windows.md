@@ -249,8 +249,8 @@ Explorer recovery, DPI/theme changes, cold toasts, startup and updates.
 
 ## Known gaps
 
-- Pneu passed Store certification and 2.2.0 is live. Store-managed updates on a
-  real PC have not been verified yet.
+- Pneu passed Store certification; Store updates are submitted by hand from the release workflow's unsigned MSIX.
+  Store-managed updates on a real PC have not been verified yet.
 - Windows can show a pairing QR and paste a `pneu://pair` link, but has no camera
   QR scanner.
 - Physical acceptance remains pending, including real LAN multicast, Tailscale

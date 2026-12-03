@@ -615,6 +615,13 @@ unique known fields or filename safety).
         "writer_device":{"$ref":"#/$defs/id"}
       }
     },
+    "member_readmits": {
+      "type":"object","required":["hlc","writer_device"],
+      "properties": {
+        "hlc":{"$ref":"#/$defs/hlc"},
+        "writer_device":{"$ref":"#/$defs/id"}
+      }
+    },
     "member": {
       "type":"object","required":["device_id","fingerprint","role","name","status","hlc","writer_device"],
       "properties": {
@@ -625,7 +632,8 @@ unique known fields or filename safety).
         "status":{"enum":["member","removed"]},
         "hlc":{"$ref":"#/$defs/hlc"},
         "writer_device":{"$ref":"#/$defs/id"},
-        "reach":{"$ref":"#/$defs/member_reach"}
+        "reach":{"$ref":"#/$defs/member_reach"},
+        "readmits":{"$ref":"#/$defs/member_readmits"}
       }
     },
     "members": {

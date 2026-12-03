@@ -1,4 +1,4 @@
-.TH PNEUD 1 "2026-10-30" "Pneu" "User Commands"
+.TH PNEUD 1 "2026-12-03" "Pneu" "User Commands"
 .SH NAME
 pneud \- direct file and clipboard sharing between paired devices
 .SH SYNOPSIS
@@ -16,19 +16,82 @@ Run the per-user daemon and tray. Normally managed by the systemd user service.
 Open the desktop window, starting the systemd user service if necessary.
 .TP
 .B status
-Show daemon status.
+Print daemon status as JSON.
 .TP
-.BI "send [--to " "DEVICE" "] " "FILE..."
-Send files to eligible paired devices, or to the explicitly selected device.
+.BI "send [--to " "DEVICE" "]... " "PATH..."
+Send 1 to 128 files or folders. Without
+.BR \-\-to ,
+follow the desktop's recipient-picker and offline-queue settings; repeat
+.B \-\-to
+to select devices explicitly. Use
+.B \-\-
+before a path starting with \-.
+.TP
+.BI "operation-status " OPERATION
+Print a send operation's state and its accepted and rejected recipients as JSON.
 .TP
 .B pair
-Create an invitation and print its link and terminal QR code.
+Create an invitation and print its link, expiry and terminal QR code.
+.TP
+.B close-pairing
+Invalidate the active invitation.
 .TP
 .B join
-Read a computer pairing invitation from standard input.
+Read a computer pairing invitation from standard input and print the attempt.
+.TP
+.BI "join-status " ATTEMPT
+Show the state of a join attempt.
+.TP
+.BI "join-confirm " ATTEMPT
+Confirm a join attempt.
+.TP
+.BI "join-cancel " ATTEMPT
+Cancel a join attempt.
+.TP
+.BI "unpair " DEVICE
+Remove the pairing with a device.
+.TP
+.BI "clipboard " "DEVICE TEXT"
+Send text to a connected device's clipboard.
+.TP
+.BI "discard-clipboard " DEVICE
+Drop pending clipboard work for a device.
+.TP
+.BI "set " "KEY VALUE"
+Change one configuration setting and save it.
+.BR true / on
+and
+.BR false / off
+are booleans and digits are numbers;
+.BR name ,
+.B save_path
+and
+.B clipboard_mode
+always take text.
+.B set
+and
+.B reload
+refuse a
+.B port
+change, and reload rejects the whole file while port differs from the running
+value; edit it in the configuration file and restart pneud.
 .TP
 .B reload
-Apply configuration changes supported without a daemon restart.
+Apply configuration file changes supported without a daemon restart.
+.TP
+.BI "sms-code \-\-since " UNIX_MS " [\-\-wait " SECS "] [\-\-sender " TEXT "] [\-\-json]"
+Print the newest one-time SMS code that reached this computer at or after
+.IR UNIX_MS ,
+waiting up to
+.I SECS
+seconds (default 120, at most 300).
+.B \-\-sender
+matches a case-insensitive substring of the sender;
+.B \-\-json
+prints code, sender, received_at and count. Requires the
+.B agent_sms_codes
+setting. Exit status: 0 found, 2 bad arguments, 3 setting off, 4 timed out,
+5 daemon not running, 1 other errors.
 .TP
 .B \-\-help
 Print the complete command list.

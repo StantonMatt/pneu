@@ -32,12 +32,20 @@ See [core.rs](../desktop/crates/pneud/src/core.rs),
 | Phone screenshots | On | Send new screenshots to eligible computers |
 | Camera photos / screen recordings | Off | Optional automatic media |
 | Manual files | Available | Android Share → Pneu or Send files; desktop window, tray/menu, Dolphin or CLI |
+| Folders | Available | Android Send folder or desktop Send Folder… to computers; Android can't receive folders yet |
+| Resumable transfers | Automatic | Interrupted files and folders resume from the receiver's checkpoint; partials expire after 24 h without progress |
 | Share clipboard on desktop | Automatically | Text and images; Include images is on by default |
 | Phone clipboard | Manual | A button, tile or share action is required |
+| Keep history | Off | Per device: up to 50 recent plus 25 pinned clipboard items, searchable; sensitive items are skipped |
+| Show battery level | On | Phone battery level and charging state on computers, held in memory only |
+| Allow ringing | On | Ring Phone from a computer: maximum alarm volume, full-screen ringing screen when allowed, 30 s limit |
+| Show notifications | Off | Phone notifications from picked apps to chosen computers; needs notification access |
+| SMS messages | Off | New SMS to allowed computers with masked codes; Android 17+ needs a companion link for codes |
+| `agent_sms_codes` | Off | Desktop config only: `pneud sms-code` reads codes kept in memory for two minutes |
 | Choose devices each time | Off | Otherwise use eligible connected recipients |
 | Queue for offline devices | Off | Optional on both phone and desktop; explicit file targets can queue offline |
 | Save received desktop files | On | System pictures folder + Pneu on Linux (falling back to ~/Pictures/Pneu), Downloads/Pneu on Mac and Windows |
-| Receive notifications / copy images | On | Platform adapters apply supported actions |
+| Receive notifications / copy received files | On | Platform adapters apply supported actions; Linux copies all files received together, Mac and Windows copy images |
 | Open images in viewer | Off | Optional |
 
 The recipient chooser can select several devices. File admission freezes their
@@ -79,8 +87,8 @@ See [outbox.rs](../desktop/crates/pneud/src/outbox.rs),
 - **macOS:** per-user daemon and supervised menu-bar/window child, native
   pasteboard and notifications. See [macOS](macos.md).
 - **Windows:** per-user daemon with tray, clipboard and toasts, an on-demand
-  window child, named-pipe IPC and NT handle-relative storage. Source and
-  sideloaded MSIX work; the Microsoft Store listing is coming. See
+  window child, named-pipe IPC and NT handle-relative storage. Available from
+  the Microsoft Store; source and sideloaded MSIX also work. See
   [Windows](windows.md).
 
 The [protocol](PROTOCOL.md) defines framing, per-pair authentication, negotiated
@@ -117,11 +125,10 @@ Later history records the implemented expansion:
 
 ## Remaining work
 
-- Microsoft Store identity, submission and certification; physical Windows
-  acceptance. Explorer Share and window drops are in review in
-  [PR #21](https://github.com/StantonMatt/pneu/pull/21).
+- Physical Windows acceptance.
 - Google Play closed testing and broader Android/network/battery acceptance.
 - Developer ID signing and notarization for the Mac app.
-- General notification mirroring and screen mirroring remain outside the implemented
-  scope. Optional Android SMS forwarding (with masked one-time codes and secret
-  clipboard copies) and desktop → phone file sending are implemented.
+- Screen mirroring and Android folder receiving remain outside the implemented
+  scope. Phone notification mirroring, optional Android SMS forwarding (with
+  masked one-time codes and secret clipboard copies) and desktop → phone file
+  sending are implemented.
