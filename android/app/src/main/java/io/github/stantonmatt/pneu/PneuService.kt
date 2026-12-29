@@ -98,6 +98,10 @@ class PneuService : Service() {
         scope.launch {graph.initialized.await();SetupNotifications.run(graph)}
         scope.launch {graph.initialized.await();graph.prefs.first {it.deviceId.isNotEmpty()};PostCommit.maintain {health();ServiceEvidence.start(this@PneuService)}; while(isActive) { PostCommit.maintainSuspending {checkHealthAlerts()}; delay(86_400_000) } }
     }
+    /** `adb shell dumpsys activity service io.github.stantonmatt.pneu/.PneuService` */
+    override fun dump(fd:java.io.FileDescriptor?,writer:java.io.PrintWriter,args:Array<out String>?) {
+        graph.sms.queue.trace().forEach(writer::println)
+    }
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         // Every command can carry a fresh foreground deadline, including a
         // sticky null intent, notification action, retry, or queued stop.

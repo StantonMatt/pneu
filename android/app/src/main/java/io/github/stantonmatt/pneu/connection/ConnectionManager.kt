@@ -39,6 +39,8 @@ data class LinkState(val status: String = "PC unreachable", val route: String = 
     }
     fun pairingSuccess(p: Prefs) = pairing.startsWith("Paired with ") && pairingPin.isNotEmpty() && p.devices.any {it.pin==pairingPin && it.generation==pairingGeneration && !it.pairingLost} && !p.pairingLost
 }
+/** Below the up-to-90 s keepalive, so an SMS on a dead link is resent in time. */
+private const val SMS_RECEIPT_TIMEOUT=15_000L
 private class RemoteError(val code: String) : Exception(code)
 class ConnectionManager(private val app:AppGraph,private val peerPin:String?=null) {
     private fun scoped(p:Prefs)=BindingTransitions.scoped(p,peerPin)
@@ -792,7 +794,7 @@ class ConnectionManager(private val app:AppGraph,private val peerPin:String?=nul
                 try {
                     val sent=send(Frame.Control(Type.SMS,json("transfer_id" to entry.id,"sender" to entry.sender,"text" to entry.text,"received_at" to entry.receivedAt)))
                     if(sent) {
-                        val response=withTimeoutOrNull((entry.expires-SystemClock.elapsedRealtime()).coerceAtLeast(1)) {receipt.await()}
+                        val response=withTimeoutOrNull((entry.expires-SystemClock.elapsedRealtime()).coerceIn(1,SMS_RECEIPT_TIMEOUT)) {receipt.await()}
                         if(response!=null)app.sms.queue.delivered(entry.id,sessionBinding)
                         else {closeSocket(ssl);throw RemoteError("timeout")}
                     } else {
