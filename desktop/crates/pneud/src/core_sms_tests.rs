@@ -410,7 +410,7 @@ async fn assert_sms_copy_text_stays_secret(text: &str) -> Result<()> {
 
 #[tokio::test]
 async fn sms_alphanumeric_copy_text_is_secret_unshared_and_expires() -> Result<()> {
-    assert_sms_copy_text_stays_secret("Your code is AB12CD").await
+    assert_sms_copy_text_stays_secret("Your code is ab12cd").await
 }
 
 #[tokio::test]
@@ -428,7 +428,7 @@ async fn sms_copy_text_expiry_preserves_a_newer_human_copy() -> Result<()> {
     core.receive_test(
         &core.store,
         &device,
-        Message::Sms(sms_message("Your code is AB12CD")),
+        Message::Sms(sms_message("Your code is ab12cd")),
         &mut None,
         &tx,
     )
@@ -513,7 +513,7 @@ async fn agent_code_is_recorded_while_locked_with_copy_off_and_never_persisted()
         core.receive_test(&core.store, &device, Message::Sms(sms_message(text)), &mut None, &tx).await?;
         rx.recv().await;
     }
-    assert!(matches!(agent_code_now(&core, later).await?, crate::sms::AgentCodeReply::Timeout));
+    assert!(matches!(agent_code_now(&core, later).await?, crate::sms::AgentCodeReply::Timeout(_)));
     core.shutdown_actions().await?;
     assert!(!data_files_contain(&dir.path().join("data"), b"482913")?);
     assert!(!data_files_contain(&dir.path().join("config"), b"482913")?);
@@ -532,7 +532,7 @@ async fn agent_codes_received_while_off_are_never_exposed() -> Result<()> {
     assert!(core.sms.lock().unwrap().agent_codes.is_empty());
     agent_codes_on(&core).await?;
     assert!(core.config().agent_sms_codes);
-    assert!(matches!(agent_code_now(&core, 0).await?, crate::sms::AgentCodeReply::Timeout));
+    assert!(matches!(agent_code_now(&core, 0).await?, crate::sms::AgentCodeReply::Timeout(_)));
     // Turning the setting off drops recorded codes, so on again exposes nothing.
     core.receive_test(&core.store, &device, Message::Sms(sms_message("OTP 551204")), &mut None, &tx).await?;
     rx.recv().await;
@@ -540,7 +540,7 @@ async fn agent_codes_received_while_off_are_never_exposed() -> Result<()> {
     core.set_setting("agent_sms_codes".into(), false.into()).await?;
     assert!(core.sms.lock().unwrap().agent_codes.is_empty());
     agent_codes_on(&core).await?;
-    assert!(matches!(agent_code_now(&core, 0).await?, crate::sms::AgentCodeReply::Timeout));
+    assert!(matches!(agent_code_now(&core, 0).await?, crate::sms::AgentCodeReply::Timeout(_)));
     core.shutdown_actions().await
 }
 
@@ -574,7 +574,7 @@ async fn agent_codes_respect_receive_policy_and_are_purged_on_unpair_and_setup_r
             core.setup_publish(guard, None, None)(delta);
         }
         assert!(core.sms.lock().unwrap().agent_codes.is_empty(), "purged on {ending}");
-        assert!(matches!(agent_code_now(&core, 0).await?, crate::sms::AgentCodeReply::Timeout));
+        assert!(matches!(agent_code_now(&core, 0).await?, crate::sms::AgentCodeReply::Timeout(_)));
         core.shutdown_actions().await?;
     }
     Ok(())
@@ -646,6 +646,9 @@ async fn sms_code_ipc_waits_times_out_reports_off_and_leaves_other_clients_worki
     // Plain output is only the code; count spans distinct values without --sender.
     let (code, out, _) = cli(&socket, &["--since", &since, "--wait", "0"]).await;
     assert_eq!((code, out.as_str()), (0, "482913\n"));
+    let (code, _, err) = cli(&socket, &["--since", &since, "--wait", "0", "--sender", "SII"]).await;
+    assert_eq!(code, exit::TIMEOUT);
+    assert!(err.trim_end().ends_with("did reach this computer: 2"), "{err}");
     let (_, out, _) = cli(&socket, &["--since", &since, "--wait", "0", "--json"]).await;
     assert_eq!(serde_json::from_str::<serde_json::Value>(&out)?["count"], 2);
     // A client that goes away mid-wait releases its waiter slot.

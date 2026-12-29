@@ -8,7 +8,7 @@ pub const CLEAR_AFTER_SECS: u64 = 60;
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct Code {
-    pub digits: String,
+    pub value: String,
     pub ranges: Vec<Range<usize>>,
 }
 fn fold(text: &str) -> String {
@@ -45,6 +45,7 @@ fn keyword(word: &str) -> bool {
             | "token"
             | "verificacion"
             | "autenticacion"
+            | "validacion"
             | "code"
             | "passcode"
             | "password"
@@ -62,7 +63,59 @@ fn fragment(word: &str) -> bool {
     )
 }
 
+/// A nearby account or card word makes a number part of that account, unless a
+/// code word comes in between: "your account code is 482913".
+fn after_fragment(left: &[String]) -> bool {
+    let near = || left.iter().rev().take(3);
+    near().take_while(|w| !keyword(w)).any(|w| fragment(w))
+        || near().any(|w| matches!(w.as_str(), "postal" | "zip"))
+}
+/// "es"/"is" can introduce a code after longer wording than the usual 7 words.
+fn introduced(left: &[String]) -> bool {
+    left.last().is_some_and(|w| w == "es" || w == "is")
+}
+/// Words for codes that aren't sign-in codes: coupons, bookings, parcels.
+fn other_code(word: &str) -> bool {
+    matches!(
+        word,
+        "descuento"
+            | "dcto"
+            | "dscto"
+            | "promo"
+            | "promocion"
+            | "cupon"
+            | "oferta"
+            | "ofertas"
+            | "off"
+            | "discount"
+            | "coupon"
+            | "sale"
+            | "reserva"
+            | "booking"
+            | "reservation"
+            | "vuelo"
+            | "flight"
+            | "seguimiento"
+            | "tracking"
+            | "pedido"
+            | "orden"
+            | "order"
+            | "envio"
+            | "patente"
+    )
+}
+/// "24HRS", "5000CLP", "31DIC": a quantity or date, not a code.
+fn unit(letters: &str) -> bool {
+    amount(&letters.to_lowercase())
+        || "HR HRS HORAS HOURS MIN MINS MINUTOS MINUTES SEG DIAS DAYS AM PM MB GB USD OFF CUOTAS \
+            ENE JAN FEB MAR ABR APR MAY JUN JUL AGO AUG SEP OCT NOV DIC DEC"
+            .split_whitespace()
+            .any(|word| word == letters)
+}
+
 /// Exactly one distinct 4–8 digit candidate within six words of a code word.
+/// Only when there is none: one 4–8 character mix of capitals and digits, then
+/// one number that "es"/"is" introduces further away.
 /// Scanning whole numeric expressions prevents recovering a suffix of a phone,
 /// date, amount or RUT after rejecting its prefix.
 pub fn detect(text: &str) -> Option<Code> {
@@ -76,7 +129,7 @@ pub fn detect(text: &str) -> Option<Code> {
             .into_iter()
             .filter_map(|(value, range)| (value == first).then_some(range))
             .collect(),
-        digits: first,
+        value: first,
     })
 }
 
@@ -86,6 +139,11 @@ fn code_candidates(text: &str) -> (Vec<String>, Vec<(String, Range<usize>)>) {
     let bytes = text.as_bytes();
     let all_words: Vec<_> = text
         .split_word_bound_indices()
+        // Unicode keeps "código:ABC" as one word.
+        .flat_map(|(at, w)| {
+            w.split(':')
+                .map(move |part| (at + part.as_ptr() as usize - w.as_ptr() as usize, part))
+        })
         .filter(|(_, w)| w.chars().any(char::is_alphanumeric))
         .collect();
     let keys: Vec<usize> = all_words
@@ -110,6 +168,7 @@ fn code_candidates(text: &str) -> (Vec<String>, Vec<(String, Range<usize>)>) {
         return (Vec::new(), Vec::new());
     }
     let mut candidates: Vec<String> = Vec::new();
+    let mut distant = Vec::new();
     let mut expressions = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
@@ -182,12 +241,7 @@ fn code_candidates(text: &str) -> (Vec<String>, Vec<(String, Range<usize>)>) {
         if left.last().is_some_and(|w| amount(w)) || right.first().is_some_and(|w| amount(w)) {
             continue;
         }
-        if left
-            .iter()
-            .rev()
-            .take(3)
-            .any(|w| fragment(w) || matches!(w.as_str(), "postal" | "zip"))
-        {
+        if after_fragment(&left) {
             continue;
         }
         // A leading letter-prefix followed by '-' is accepted; numeric prefixes
@@ -196,12 +250,75 @@ fn code_candidates(text: &str) -> (Vec<String>, Vec<(String, Range<usize>)>) {
             .iter()
             .position(|(at, w)| *at <= start && start < *at + w.len())
             .unwrap_or_else(|| all_words.iter().take_while(|(at, _)| *at < start).count());
-        if !keys.iter().any(|key| key.abs_diff(position) <= 7) {
-            continue;
+        match keys.iter().map(|key| key.abs_diff(position)).min() {
+            Some(0..=7) => candidates.push(digits),
+            Some(8..=12) if introduced(&left) => distant.push(digits),
+            _ => {}
         }
-        candidates.push(digits);
+    }
+    if candidates.is_empty() {
+        for (value, range) in mixed_candidates(text, &all_words, &keys) {
+            candidates.push(value.clone());
+            expressions.push((value, range));
+        }
+    }
+    if candidates.is_empty() {
+        candidates = distant;
     }
     (candidates, expressions)
+}
+
+/// Standalone mixes of capitals and digits ("3KQWXB") near a code word. A bare
+/// "código"/"code" also names coupons and bookings, so there it takes a message
+/// without such words and a token that isn't a word plus a number ("VERANO20").
+fn mixed_candidates(
+    text: &str,
+    all_words: &[(usize, &str)],
+    keys: &[usize],
+) -> Vec<(String, Range<usize>)> {
+    let other = text.contains('%') || words(text).iter().any(|w| other_code(w));
+    let mut found = Vec::new();
+    for part in text.split(|c: char| c.is_whitespace() || ":,;()\"".contains(c)) {
+        let token = part.trim_matches(|c: char| ".!?¡¿'«»“”".contains(c));
+        let letters = token.trim_start_matches(|c: char| c.is_ascii_digit());
+        if !(4..=8).contains(&token.len())
+            || !token
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+            || !token.bytes().any(|b| b.is_ascii_digit())
+            || letters.is_empty()
+            || (letters.len() < token.len() && unit(letters))
+        {
+            continue;
+        }
+        let start = token.as_ptr() as usize - text.as_ptr() as usize;
+        let position = all_words.iter().take_while(|(at, _)| *at < start).count();
+        let left = words(&text[..start]);
+        let reach = if introduced(&left) { 12 } else { 7 };
+        let mut near = keys
+            .iter()
+            .filter(|key| key.abs_diff(position) <= reach)
+            .map(|key| fold(all_words[*key].1))
+            .peekable();
+        if near.peek().is_none() || after_fragment(&left) {
+            continue;
+        }
+        let sign_in = near.any(|w| !matches!(w.as_str(), "codigo" | "cod" | "code"));
+        let word_number = letters.len() == token.len()
+            && letters
+                .trim_end_matches(|c: char| c.is_ascii_digit())
+                .bytes()
+                .all(|b| b.is_ascii_uppercase());
+        let refused = if sign_in {
+            other && word_number
+        } else {
+            other || word_number
+        };
+        if !refused {
+            found.push((token.to_owned(), start..start + token.len()));
+        }
+    }
+    found
 }
 
 pub fn clean(text: &str) -> String {
@@ -221,7 +338,7 @@ pub fn masked(text: &str, code: Option<&Code>) -> String {
     };
     text.char_indices()
         .map(|(at, c)| {
-            if c.is_ascii_digit() && ranges.iter().any(|r| r.contains(&at)) {
+            if c.is_ascii_alphanumeric() && ranges.iter().any(|r| r.contains(&at)) {
                 '•'
             } else {
                 c
@@ -290,6 +407,16 @@ mod tests {
                 "Código 482913 para entrar. No lo compartas con ninguna otra persona. Repito: 482913.",
                 Some("482913"),
             ),
+            ("Your Example account code is 482913", Some("482913")),
+            (
+                "Tu código para entrar en la app de Example es 482913",
+                Some("482913"),
+            ),
+            (
+                "Su código de verificación es 482913. El número de su solicitud es 1234567",
+                Some("482913"),
+            ),
+            ("Zip code 9021045, your PIN is ready", None),
             ("Código de tarjeta terminada en 1234", None),
             ("Código de account ending in 1234", None),
             ("Código 2500 CLP", None),
@@ -316,11 +443,59 @@ mod tests {
             ("Código 987654321", None),
         ] {
             assert_eq!(
-                detect(text).as_ref().map(|c| c.digits.as_str()),
+                detect(text).as_ref().map(|c| c.value.as_str()),
                 expected,
                 "{text}"
             );
         }
+    }
+    #[test]
+    fn codes_mixing_capitals_and_digits_without_ordinary_words() {
+        for (text, expected) in [
+            ("Su código de validación es: 3KQWXB", Some("3KQWXB")),
+            ("SII: su codigo de verificacion es HT7RWM.", Some("HT7RWM")),
+            ("Código de verificación:RWMQT4", Some("RWMQT4")),
+            ("Tu código de Uber es 7KP2QX", Some("7KP2QX")),
+            ("K7P2QX is your verification code", Some("K7P2QX")),
+            ("Clave dinámica 3KQWXB, vence en 15MIN", Some("3KQWXB")),
+            (
+                "Código de validación 3KQWXB. El número de su última solicitud es 1234567",
+                Some("3KQWXB"),
+            ),
+            ("Usa tu código hasta el 31DIC", None),
+            (
+                "Código de verificación K7P2QX para tu pedido",
+                Some("K7P2QX"),
+            ),
+            // A numeric code still wins over anything mixed.
+            ("Compra en LOCAL24, tu clave es 482913", Some("482913")),
+            ("Tu código 482913 vence en 15MIN", Some("482913")),
+            ("Validación: 482913", Some("482913")),
+            ("Tu clave es 3KQWXB o 7HTRWM", None),
+            ("Usa el código VERANO20 en tu próxima compra", None),
+            ("CYBER24: 20% con el código 2XCYBER", None),
+            ("Tu código de reserva es X7K2QP", None),
+            ("Código de seguimiento AB12CD34", None),
+            ("Tu clave dinámica vence en 24HRS", None),
+            ("Tu clave se activa a las 8:30PM", None),
+            ("Clave de la cuenta AB12CD bloqueada", None),
+            ("NO COMPARTAS TU CLAVE CON NADIE. BANCO", None),
+            ("Tu clave está en https://sii.example/3KQWXB", None),
+            ("Tu clave: 3kqwxb7", None),
+            ("Nos vemos en la sala 3KQWXB", None),
+        ] {
+            let code = detect(text);
+            assert_eq!(code.as_ref().map(|c| c.value.as_str()), expected, "{text}");
+        }
+        let text = "Su código de validación es: 3KQWXB";
+        assert_eq!(
+            masked(text, detect(text).as_ref()),
+            "Su código de validación es: ••••••"
+        );
+        assert_eq!(
+            masked("Tu clave es 3KQWXB o 7HTRWM", None),
+            "Tu clave es •••••• o ••••••"
+        );
     }
     #[test]
     fn ambiguous_candidates_are_masked_without_relaxing_detection() {
@@ -477,7 +652,8 @@ pub enum AgentCodeReply {
     /// The newest matching code and the number of distinct matching values.
     Code(AgentCode, usize),
     Off,
-    Timeout,
+    /// No match; how many SMS of any kind the phone got since then and passed on.
+    Timeout(usize),
 }
 
 /// Wakes `pneud sms-code` waiters and bounds how many may wait at once.

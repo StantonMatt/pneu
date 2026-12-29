@@ -108,7 +108,13 @@ impl Core {
         if !scope.allows(&origin) || !self.connection_current(store, device) {
             return Ok(());
         }
+        let message_id = message.transfer_id.clone();
+        // Where a message was lost, for the journal: never its sender or text.
+        let trace = |stage: String| {
+            eprintln!("pneud: SMS {} {stage}", &message_id.as_str()[..8]);
+        };
         if !self.pair_allows(device, device, &self.identity.device_id, "sms") {
+            trace("refused: receiving SMS from this phone is off".into());
             tx.send(nack(message.transfer_id, NackCode::UnsupportedKind))
                 .await?;
             return Ok(());
@@ -117,7 +123,11 @@ impl Core {
             device: device.clone(),
             id: message.transfer_id.clone(),
         };
+        let delay = crate::now_ms().saturating_sub(message.received_at);
         if !sms::fresh(message.received_at, crate::now_ms()) {
+            trace(format!(
+                "dropped: reached this computer {delay} ms after the phone"
+            ));
             tx.send(Message::Ack(Ack {
                 transfer_id: message.transfer_id,
                 deduplicated: true,
@@ -136,6 +146,7 @@ impl Core {
             return Ok(());
         };
         if !remembered {
+            trace("received again; already handled".into());
             tx.send(Message::Ack(Ack {
                 transfer_id: message.transfer_id,
                 deduplicated: true,
@@ -144,6 +155,14 @@ impl Core {
             return Ok(());
         }
         let code = sms::detect(&message.text);
+        trace(format!(
+            "reached this computer {delay} ms after the phone; {}",
+            if code.is_some() {
+                "code found"
+            } else {
+                "no code recognized"
+            }
+        ));
         if let Some(code) = &code {
             self.record_agent_code(store, scope, &origin, device, code, &message.sender);
         }
@@ -153,7 +172,7 @@ impl Core {
             if self.config().copy_sms_codes && !self.actions.screen_locked().await {
                 match self
                     .copy_sms_text(
-                        code.digits.clone(),
+                        code.value.clone(),
                         Some(message.received_at),
                         Some((scope.clone(), origin.clone())),
                         store,
@@ -283,7 +302,7 @@ impl Core {
             }
             state.record_agent_code(sms::AgentCode {
                 device: device.clone(),
-                code: code.digits.clone(),
+                code: code.value.clone(),
                 sender: sender.to_owned(),
                 arrived_at: crate::now_ms(),
             });
@@ -293,7 +312,10 @@ impl Core {
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(sms::AGENT_CODE_TTL_MS + 1_000)).await;
             if let Some(state) = state.upgrade() {
-                state.lock().expect("SMS").prune_agent_codes(crate::now_ms());
+                state
+                    .lock()
+                    .expect("SMS")
+                    .prune_agent_codes(crate::now_ms());
             }
         });
     }
@@ -317,16 +339,24 @@ impl Core {
             if !enabled {
                 return Ok(sms::AgentCodeReply::Off);
             }
-            let found = self.sms.lock().expect("SMS").agent_code(
-                since,
-                sender.as_deref(),
-                crate::now_ms(),
-            );
+            let found =
+                self.sms
+                    .lock()
+                    .expect("SMS")
+                    .agent_code(since, sender.as_deref(), crate::now_ms());
             if let Some((code, count)) = found {
                 return Ok(sms::AgentCodeReply::Code(code, count));
             }
+            let timeout = || {
+                let state = self.sms.lock().expect("SMS");
+                let arrived = state
+                    .messages
+                    .iter()
+                    .filter(|(_, m)| m.received_at >= since);
+                Ok(sms::AgentCodeReply::Timeout(arrived.count()))
+            };
             if tokio::time::Instant::now() >= deadline {
-                return Ok(sms::AgentCodeReply::Timeout);
+                return timeout();
             }
             if slot.is_none() {
                 slot = Some(
@@ -338,7 +368,7 @@ impl Core {
             tokio::select! {
                 _ = &mut arrived => {}
                 changed = config.changed() => changed.context("configuration closed")?,
-                _ = tokio::time::sleep_until(deadline) => return Ok(sms::AgentCodeReply::Timeout),
+                _ = tokio::time::sleep_until(deadline) => return timeout(),
                 _ = self.wait_shutdown() => bail!("pneud is shutting down"),
             }
         }
@@ -379,7 +409,7 @@ impl Core {
             let Some(code) = &code else {
                 return;
             };
-            code.digits.clone()
+            code.value.clone()
         } else {
             message.text
         };

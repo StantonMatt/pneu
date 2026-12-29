@@ -549,7 +549,7 @@ async fn handle(core: Arc<Core>, stream: ServerStream) -> Result<()> {
             match reply {
                 crate::sms::AgentCodeReply::Code(code,count)=>serde_json::json!({"status":"code","code":code.code,"sender":code.sender,"received_at":code.arrived_at,"count":count}),
                 crate::sms::AgentCodeReply::Off=>serde_json::json!({"status":"off"}),
-                crate::sms::AgentCodeReply::Timeout=>serde_json::json!({"status":"timeout"}),
+                crate::sms::AgentCodeReply::Timeout(sms)=>serde_json::json!({"status":"timeout","sms":sms}),
             }
         },
         Command::Rename{name}=>{core.rename(name).await?;serde_json::Value::Null},
@@ -992,7 +992,13 @@ pub async fn sms_code_cli(
                 "agent SMS codes are off; turn them on with `pneud set agent_sms_codes true`"
                     .to_owned(),
             ),
-            Some("timeout") => (TIMEOUT, "no matching code arrived in time".to_owned()),
+            Some("timeout") => (
+                TIMEOUT,
+                format!(
+                    "no matching code arrived in time; SMS that did reach this computer: {}",
+                    value["sms"]
+                ),
+            ),
             _ => (OTHER, "unexpected daemon reply".to_owned()),
         },
     };

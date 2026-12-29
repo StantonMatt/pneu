@@ -15,6 +15,8 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
+import java.time.LocalDateTime
+import java.time.temporal.ChronoUnit
 import java.util.Locale
 
 /** Only RAM owns SMS. Monotonic expiry cannot be extended by a wall-clock change. */
@@ -22,16 +24,29 @@ internal class SmsQueue(private val elapsed:()->Long=SystemClock::elapsedRealtim
     class Entry(val id:String,val sender:String,val text:String,val receivedAt:Long,val expires:Long,
                 val targets:MutableSet<DeliveryBinding>,val epoch:Long,val switches:Map<String,PairField>)
     private val entries=ArrayDeque<Entry>()
+    private val trace=ArrayDeque<String>()
+    /** Where a message was lost, for `dumpsys activity service`. Never a sender or text. */
+    @Synchronized fun note(stage:String) {
+        if(trace.size>=100)trace.removeFirst()
+        trace.add("${LocalDateTime.now().truncatedTo(ChronoUnit.SECONDS)} $stage")
+    }
+    @Synchronized fun trace():List<String> = trace.toList()
     @Synchronized fun add(sender:String,text:String,receivedAt:Long,targets:Collection<DeliveryBinding>,epoch:Long=0,switches:Map<String,PairField> = emptyMap(),arrivedElapsed:Long=elapsed()) {
         expire()
-        if(targets.isEmpty())return
+        if(targets.isEmpty()) {note("SMS arrived; no computer to send it to");return}
         if(entries.size>=128)entries.removeFirst()
-        entries.add(Entry(randomId(),sender,text,receivedAt,arrivedElapsed+120_000,targets.toMutableSet(),epoch,switches))
+        val id=randomId()
+        note("SMS ${id.take(8)} arrived for ${targets.size} computer(s)")
+        entries.add(Entry(id,sender,text,receivedAt,arrivedElapsed+120_000,targets.toMutableSet(),epoch,switches))
     }
     @Synchronized fun remaining():Long? {expire();return entries.minOfOrNull {it.expires-elapsed()}}
-    @Synchronized fun expire() {entries.removeAll {it.expires<=elapsed() || it.targets.isEmpty()}}
+    @Synchronized fun expire() {entries.removeAll {
+        val expired=it.expires<=elapsed()
+        if(expired && it.targets.isNotEmpty())note("SMS ${it.id.take(8)} expired; ${it.targets.size} computer(s) not reached")
+        expired || it.targets.isEmpty()
+    }}
     @Synchronized fun prune(p:Prefs,permission:Boolean) {
-        entries.forEach {entry->entry.targets.removeAll {target-> !allowed(p,permission,target) || entry.epoch!=p.smsEpoch || entry.switches[target.pcId]?.let {it!=p.devices.find {it.deviceId==target.pcId}?.settings?.get("${p.deviceId}/${target.pcId}/sms")}==true}}
+        entries.forEach {entry->if(entry.targets.removeAll {target-> !allowed(p,permission,target) || entry.epoch!=p.smsEpoch || entry.switches[target.pcId]?.let {it!=p.devices.find {it.deviceId==target.pcId}?.settings?.get("${p.deviceId}/${target.pcId}/sms")}==true})note("SMS ${entry.id.take(8)} withdrawn: SMS, Pause or pairing changed")}
         expire()
     }
     /** Snapshot emissions only wake cleanup; admission and pruning share current policy. */
@@ -39,7 +54,12 @@ internal class SmsQueue(private val elapsed:()->Long=SystemClock::elapsedRealtim
         prune(read(),permission())
     }
     @Synchronized fun next(binding:DeliveryBinding):Entry? {expire();return entries.firstOrNull {binding in it.targets}}
-    @Synchronized fun delivered(id:String,binding:DeliveryBinding) {entries.find {it.id==id}?.targets?.remove(binding);expire()}
+    @Synchronized fun delivered(id:String,binding:DeliveryBinding) {
+        entries.find {it.id==id}?.let {
+            if(it.targets.remove(binding))note("SMS ${id.take(8)} answered by ${binding.pcId.take(8)} after ${elapsed()-it.expires+120_000} ms")
+        }
+        expire()
+    }
     companion object {
         fun allowed(p:Prefs,permission:Boolean,target:DeliveryBinding):Boolean {
             val peer=p.devices.find {it.deviceId==target.pcId} ?: return false
@@ -91,7 +111,13 @@ class SmsReceiver:BroadcastReceiver() {
                 withTimeout(9000) {
                     val app=context.graph
                     app.awaitPrefs()
-                    if(!app.prefs.value.sms || app.prefs.value.paused || !context.granted(Manifest.permission.RECEIVE_SMS))return@withTimeout
+                    if(!app.prefs.value.sms || app.prefs.value.paused || !context.granted(Manifest.permission.RECEIVE_SMS)) {
+                        app.sms.queue.note("SMS arrived; not sent: SMS off, paused or no permission")
+                        return@withTimeout
+                    }
+                    // Android 17 can hold codes for hours before apps get them.
+                    val held=(receivedAt-(messages.maxOfOrNull {it.timestampMillis} ?: receivedAt))/1000
+                    if(held>60)app.sms.queue.note("Next SMS reached Pneu $held s after the network sent it")
                     val country=context.getSystemService(TelephonyManager::class.java).simCountryIso.uppercase(Locale.ROOT)
                     messages.groupBy {it.originatingAddress.orEmpty()}.forEach {(address,parts)->
                         val sender=if(address.any(Char::isLetter) || address.count(Char::isDigit)<=6)address
@@ -101,7 +127,10 @@ class SmsReceiver:BroadcastReceiver() {
                     // SMS broadcasts are an Android background-start exemption.
                     PneuService.start(context)
                 }
-            } catch(_:Exception) { /* Never put sender, text, or exceptions containing PDUs in logs. */ }
+            } catch(_:Exception) {
+                // Never put sender, text, or exceptions containing PDUs in logs.
+                runCatching {context.graph.sms.queue.note("SMS arrived; handling it failed")}
+            }
             finally {pending.finish()}
         }
     }

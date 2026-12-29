@@ -129,7 +129,10 @@ upload checklist are in [play/](play/checklist.md).
   the computer's `sms_v2` and the pair's SMS switch; a change to any of them
   drops queued messages. On mobile data that policy excludes, a connection kept
   for SMS advertises only `mesh`, `sms_v2`, `setup` and `ring_v1` (when allowed).
-  Computers detect and copy codes.
+  Computers detect and copy codes. A computer that doesn't answer within 15
+  seconds is reconnected and sent the SMS again. `SmsQueue.trace` keeps the last
+  100 delivery stages in RAM, without senders or text, for `dumpsys` (see the
+  desktop README's "Finding a lost SMS").
 - **SMS codes on Android 17** (`features/SmsCompanion`): on API 37+, Android
   delivers SMS codes to Pneu only after a CompanionDeviceManager link (see
   [declarations](play/declarations.md)). `SmsCompanionModel` requests one

@@ -128,7 +128,7 @@ check and a refused connection.
 
 Turn on **SMS messages** under Android Settings → Send automatically and allow SMS access. Each paired computer receives messages by default; **Send SMS** / **Receive SMS** controls each pair. Computers running an older Pneu must be updated first. Only new real SMS broadcasts are forwarded, not RCS, MMS or other notifications. Pause also pauses SMS; offline messages expire from phone memory after two minutes.
 
-SMS notices always show, even when **Show notifications** for received files is off. Detected one-time codes are masked; **Copy codes to clipboard** (on by default) copies only the code. **Copy Code** and **Copy Text** retry explicitly. Secret copies set the platform's history exclusion markers, are never forwarded by Pneu, and clear after 60 seconds only while the same copy still owns the clipboard. On macOS this is best-effort: a change-count re-check immediately precedes clearing, but AppKit cannot make those two operations atomic. A newer clipboard change wins over an arriving code. Automatic copy skips locked sessions. Linux queries logind, then the session screensaver; macOS checks the console lock property and Windows checks the input desktop. If a lock query is unavailable, the approved fallback permits copying. Clipboard managers must honor the platform markers to exclude history.
+SMS notices always show, even when **Show notifications** for received files is off. Detected one-time codes (4–8 digits, or 4–8 capitals and digits together such as `3KQWXB`) are masked; **Copy codes to clipboard** (on by default) copies only the code. **Copy Code** and **Copy Text** retry explicitly. Secret copies set the platform's history exclusion markers, are never forwarded by Pneu, and clear after 60 seconds only while the same copy still owns the clipboard. On macOS this is best-effort: a change-count re-check immediately precedes clearing, but AppKit cannot make those two operations atomic. A newer clipboard change wins over an arriving code. Automatic copy skips locked sessions. Linux queries logind, then the session screensaver; macOS checks the console lock property and Windows checks the input desktop. If a lock query is unavailable, the approved fallback permits copying. Clipboard managers must honor the platform markers to exclude history.
 
 ### Codes for local agents
 
@@ -144,6 +144,13 @@ pneud sms-code --since "$(python3 -c 'import time;print(int(time.time()*1000))')
 - `--json`: print `{"code":…,"sender":…,"received_at":…,"count":…}`, where `count` is the number of distinct matching codes; otherwise only the code is printed.
 
 The newest matching code wins and reading doesn't consume it. Exit codes: `0` found, `2` bad flags, `3` setting off (also if it's turned off while waiting), `4` timed out, `5` pneud not running, `1` other errors. While it's on, any process running as this user can read codes received in the last two minutes.
+
+### Finding a lost SMS
+
+Both ends record what happened to each SMS under the same short ID, never its sender or text. A `pneud sms-code` timeout also says how many SMS did reach this computer since `--since`.
+
+- **This computer:** `pneud`'s output (`journalctl --user -u pneud | grep SMS` on Linux) says whether each SMS reached it, how long after the phone got it, and whether a code was recognized.
+- **The phone:** `adb shell dumpsys activity service io.github.stantonmatt.pneu/.PneuService` lists recent SMS as arrived, answered by a computer, expired or not sent, until Pneu restarts. An SMS missing there never reached Pneu: it was RCS, or Android 17 is holding it.
 
 ## Phone battery, Ring and notifications
 

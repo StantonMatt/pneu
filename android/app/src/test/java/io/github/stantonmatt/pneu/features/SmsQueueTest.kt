@@ -34,6 +34,9 @@ class SmsQueueTest {
         assertNull(queue.next(binding));assertEquals(id,queue.next(other)!!.id)
         elapsed=120_099;assertNotNull(queue.next(other))
         elapsed=120_100;assertNull(queue.next(other))
+        val stages=queue.trace().map {it.substringAfter(' ')}
+        assertEquals(listOf("arrived for 2 computer(s)","answered by ${pc.take(8)} after 0 ms","expired; 1 computer(s) not reached")
+            .map {"SMS ${id.take(8)} $it"},stages)
         queue.add("Bank","delayed receiver",123,listOf(binding),arrivedElapsed=100)
         assertNull(queue.next(binding))
     }
